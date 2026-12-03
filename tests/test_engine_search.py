@@ -14,6 +14,7 @@ import time
 from collections import Counter
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 
 import chess
 import chess.engine
@@ -328,6 +329,28 @@ def test_a_thread_that_panics_or_fails_ends_the_search_with_an_error(concurrent_
         assert len(searches) == 0
         searches.start(0, chess.STARTING_FEN, [], 600)
         assert len(searches) == 1
+
+#TCEC game 54: a round loop thread that never ended held back the move until the flag; the search is given up just past its deadline and
+#extension, and the loop let go unjoined (dropping it would wait for the thread)
+def test_a_search_whose_rust_threads_hang_is_given_up(monkeypatch):
+    class HungLoop:
+        abandoned_at = None
+
+        def wait(self, seconds):
+            time.sleep(seconds)
+
+        def abandon(self):
+            self.abandoned_at = time.perf_counter()
+    hung = HungLoop()
+    monkeypatch.setattr(engine_search, "cuda_runtime", lambda: SimpleNamespace(addresses=dict))
+    search = SimpleNamespace(network_cpus=None, networks=[], searches=SimpleNamespace(round_loop=lambda *arguments: hung),
+                             rust_round_settings=dict, round_times=[])
+    deadline, extension = time.perf_counter() + 0.05, (0, 0.1)
+    run = engine_search.SearchRun(None, deadline, extension, False, None, None, math.inf, (0, 0, 0))
+    with pytest.raises(RuntimeError, match="had not ended"):
+        EngineSearch.rounds_in_rust(search, run)
+    given_up_after = hung.abandoned_at - (deadline + extension[1])
+    assert engine_search.HUNG_SECONDS <= given_up_after < engine_search.HUNG_SECONDS + 0.5
 
 #a thread that finds the deadline due must not stop a fresh tree before the first leaf of another thread is out
 @gpu

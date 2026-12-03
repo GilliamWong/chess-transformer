@@ -47,6 +47,9 @@ SPEED_WAIT_SECONDS = 0.2
 TABLE_MOVE_SHARE = 0.5
 INFO_SECONDS = 1.0
 RUST_WAIT_SECONDS = 0.005
+#how long past its deadline and extension a search's rust threads may run before it is given up as stuck: half uci.py's RESERVE_SECONDS,
+#which a move's time never takes, so that uci's fallback move still comes before the flag
+HUNG_SECONDS = 0.5
 CACHE_POSITIONS = 5_000_000
 #the threads that look for a kept tree's stale leaves after a move, while the opponent thinks (a tree with transpositions has none to look for);
 #0 for the next search's start to look
@@ -405,7 +408,11 @@ class EngineSearch:
         loop = self.searches.round_loop(networks, cuda_runtime().addresses(),
                                         self.rust_round_settings(), run.simulations, seconds, run.extension, run.only_move, run.root,
                                         list(self.round_times))
+        give_up_at = None if run.deadline is None else run.deadline + (run.extension[1] if run.extension else 0.0) + HUNG_SECONDS
         while (report := loop.wait(RUST_WAIT_SECONDS)) is None:
+            if give_up_at is not None and time.perf_counter() >= give_up_at:
+                loop.abandon()
+                raise RuntimeError(f"the search's threads had not ended {HUNG_SECONDS} s past its deadline")
             if run.told is not None and run.told.is_set():
                 loop.tell_stop()
             if run.info is not None and time.perf_counter() >= run.next_info:

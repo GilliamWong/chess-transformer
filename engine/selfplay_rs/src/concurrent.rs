@@ -1,6 +1,8 @@
 //the state lock is held only to find the searches and to queue or take a round, never around a gather or a finish
 use super::*;
 use search::SharedTree;
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Condvar;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
@@ -21,20 +23,37 @@ struct HelpedGather {
     left: Condvar, //a helper has left the gather
 }
 
-//the helpers the gather still takes, those gathering, and what the ones done found (leaves and their boards)
+//the helpers the gather still takes, those gathering, what the ones done found (leaves and their boards), and the first one's panic
 struct HelpedState {
     wanted: usize,
     gathering: usize,
     found: Vec<(Vec<PendingLeaf>, Vec<u8>)>,
+    failed: Option<Box<dyn Any + Send>>,
 }
 
+#[cfg(test)]
+static HELPER_PANICS: AtomicBool = AtomicBool::new(false);
+
 impl HelpedGather {
+    //a helper's panic is the gather's owner's to raise (Helpers::close): the helper still leaves, or the owner would wait for it forever
     fn help(&self) {
         let mut boards = Vec::new();
         let (tables, cache) = (self.tables.as_deref(), self.cache.as_deref());
-        let leaves = self.tree.gather_together(&self.round, &self.together, None, &self.settings, tables, cache, &mut boards);
+        let gathered = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if HELPER_PANICS.swap(false, Ordering::AcqRel) {
+                panic!("a test's helper panic");
+            }
+            self.tree.gather_together(&self.round, &self.together, None, &self.settings, tables, cache, &mut boards)
+        }));
         let mut state = self.state.lock().expect("a gather's helpers");
-        state.found.push((leaves, boards));
+        match gathered {
+            Ok(leaves) => state.found.push((leaves, boards)),
+            Err(payload) => {
+                self.together.end();
+                state.failed.get_or_insert(payload);
+            }
+        }
         state.gathering -= 1;
         self.left.notify_all();
     }
@@ -122,8 +141,8 @@ impl Helpers {
         self.wanted.posted.notify_all();
     }
 
-    //the gather takes no more helpers; returns what its helpers found once the last of them has left
-    fn close(&self, gather: &Arc<HelpedGather>) -> Vec<(Vec<PendingLeaf>, Vec<u8>)> {
+    //the gather takes no more helpers; returns what its helpers found once the last of them has left, or the first one's panic
+    fn close(&self, gather: &Arc<HelpedGather>) -> Result<Vec<(Vec<PendingLeaf>, Vec<u8>)>, Box<dyn Any + Send>> {
         {
             let mut gathers = self.wanted.gathers.lock().expect("the gathers that want helpers");
             let mut state = gather.state.lock().expect("a gather's helpers");
@@ -135,7 +154,10 @@ impl Helpers {
         }
         let state = gather.state.lock().expect("a gather's helpers");
         let mut state = gather.left.wait_while(state, |state| state.gathering > 0).expect("a gather's helpers");
-        std::mem::take(&mut state.found)
+        match state.failed.take() {
+            Some(payload) => Err(payload),
+            None => Ok(std::mem::take(&mut state.found)),
+        }
     }
 }
 
@@ -323,13 +345,20 @@ impl Searches {
             settings: self.settings,
             tables: self.tables.clone(),
             cache: self.shared_cache.clone(),
-            state: Mutex::new(HelpedState { wanted: 0, gathering: 0, found: Vec::new() }),
+            state: Mutex::new(HelpedState { wanted: 0, gathering: 0, found: Vec::new(), failed: None }),
             left: Condvar::new(),
         });
         let call_for_help = || helpers.post(&gather, self.gather_helpers);
-        let mut queued = tree.gather_together(round, &gather.together, Some((alone, &call_for_help)), settings, tables, cache, boards);
+        //closed whoever panicked: a gather left posted keeps its tree alive and takes helpers for nothing. The call's own panic goes first
+        let gathered = catch_unwind(AssertUnwindSafe(|| {
+            tree.gather_together(round, &gather.together, Some((alone, &call_for_help)), settings, tables, cache, boards)
+        }));
         gather.together.end();
-        let found = helpers.close(&gather);
+        let closed = helpers.close(&gather);
+        let (mut queued, found) = match (gathered, closed) {
+            (Ok(queued), Ok(found)) => (queued, found),
+            (Err(payload), _) | (Ok(_), Err(payload)) => resume_unwind(payload),
+        };
         if !found.is_empty() {
             self.helped[0].fetch_add(1, Ordering::Relaxed);
         }
@@ -606,5 +635,46 @@ mod tests {
         assert_eq!(search.score(Some(edge)), 1.0);
         chosen.set_counts(2, 0, -1.0);
         assert_eq!(search.score(Some(edge)), 0.0);
+    }
+
+    //a helper that panics leaves its gather, whose owner gets the panic instead of waiting forever (TCEC game 54), and helps on
+    #[test]
+    fn a_helpers_panic_is_raised_by_the_gathers_owner() {
+        let board = Chess::default();
+        let tree = Arc::new(SharedTree::new(board.clone(), vec![position_key(&board)]));
+        let settings = SearchSettings {
+            c_puct: 0.9,
+            c_puct_factor: 1.9,
+            c_puct_base: 38739.0,
+            fpu_reduction: 0.16,
+            draw: 0.5,
+            value_sharpness: 1.0,
+            certainty: false,
+            transpositions: false,
+        };
+        let helpers = Helpers::new(1, None);
+        let helped_and_closed = || {
+            let gather = Arc::new(HelpedGather {
+                tree: tree.clone(),
+                round: Round { id: 0, leaves: 4, simulations: 4, collisions: 0, visit_limit: 100, memory_limit: usize::MAX },
+                together: Together::default(),
+                settings,
+                tables: None,
+                cache: None,
+                state: Mutex::new(HelpedState { wanted: 0, gathering: 0, found: Vec::new(), failed: None }),
+                left: Condvar::new(),
+            });
+            helpers.post(&gather, 1);
+            while gather.state.lock().expect("a gather's helpers").wanted > 0 {
+                std::thread::yield_now();
+            }
+            helpers.close(&gather)
+        };
+
+        HELPER_PANICS.store(true, Ordering::Release);
+        let Err(failed) = helped_and_closed() else { panic!("the helper's panic is the owner's") };
+        assert_eq!(failed.downcast_ref::<&str>(), Some(&"a test's helper panic"));
+        let found = helped_and_closed().expect("the helper still helps");
+        assert_eq!(found.len(), 1);
     }
 }

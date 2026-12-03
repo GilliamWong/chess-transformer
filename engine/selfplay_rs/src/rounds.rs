@@ -594,6 +594,15 @@ impl RoundLoop {
         self.shared.told.store(true, Ordering::Relaxed);
     }
 
+    //for a loop whose threads have not ended long past its deadline: they are told to stop and let go unjoined, since dropping the
+    //loop would wait for them, and the networks and searches they may still be in are never freed
+    fn abandon(&mut self) {
+        self.shared.told.store(true, Ordering::Relaxed);
+        self.threads.clear();
+        std::mem::forget(std::mem::take(&mut self._networks));
+        std::mem::forget(Arc::clone(&self._searches));
+    }
+
     fn counts(&self) -> PyResult<(Vec<f64>, u64, u64)> {
         let run = self.shared.lock()?;
         Ok((run.round_times.iter().copied().collect(), run.batches, run.boards))
