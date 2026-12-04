@@ -136,8 +136,16 @@ pub(super) fn holds_back_freed_room(memory_limit: usize, footprint_bytes: usize,
     memory_limit != usize::MAX && footprint_bytes < memory_limit && nodes < Nodes::CAPACITY / 4 * 3
 }
 
+//what an entry holds: its node, and the node's position_identity check, which a hit must match (Tree keeps it beside the node; a
+//node here is a cache line with no room). A node of a position whose key another's entry holds is in no entry
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Named {
+    node: u32,
+    check: u32,
+}
+
 struct SharedGraph {
-    shards: Box<[Mutex<KeyMap<u32>>]>,
+    shards: Box<[Mutex<KeyMap<Named>>]>,
     entries: Alone<AtomicUsize>,
 }
 
@@ -146,14 +154,14 @@ impl SharedGraph {
         SharedGraph { shards: (0..TABLE_SHARDS).map(|_| Mutex::new(KeyMap::default())).collect(), entries: Alone(AtomicUsize::new(0)) }
     }
 
-    fn shard(&self, entry: u64) -> &Mutex<KeyMap<u32>> {
+    fn shard(&self, entry: u64) -> &Mutex<KeyMap<Named>> {
         &self.shards[(entry >> 56) as usize % TABLE_SHARDS]
     }
 
     //the entry's node is `id`'s no more; an entry made over meanwhile by a new node stays
     fn remove_if(&self, entry: u64, id: u32) {
         let mut shard = self.shard(entry).lock().expect("a table shard");
-        if shard.get(&entry) == Some(&id) {
+        if shard.get(&entry).is_some_and(|named| named.node == id) {
             shard.remove(&entry);
             self.entries.fetch_sub(1, Ordering::Relaxed);
         }
@@ -325,6 +333,8 @@ pub struct Counts {
     pub assists: AtomicU64,
     //the descents that ended on a leaf another one owned and stayed in flight to their calls' ends
     pub collisions: AtomicU64,
+    //the nodes made for a position whose key another position's entry held (child_node)
+    pub key_clashes: AtomicU64,
 }
 
 pub struct SharedTree {
@@ -449,7 +459,8 @@ impl SharedTree {
             let graph = SharedGraph::new();
             self.root().set_halfmoves(halfmove_count(self.board.halfmoves()));
             let entry = graph_key(self.root().key(), u32::from(self.root().halfmoves()));
-            graph.shard(entry).lock().expect("a table shard").insert(entry, self.root as u32);
+            let named = Named { node: self.root as u32, check: position_identity(&self.board).1 };
+            graph.shard(entry).lock().expect("a table shard").insert(entry, named);
             graph.entries.fetch_add(1, Ordering::Relaxed);
             self.graph = Some(graph);
         }
@@ -947,7 +958,7 @@ impl SharedTree {
             return (self.links.child(link) as usize, link);
         }
         self.play_path(board, unplayed);
-        let (key, halfmoves) = (position_key(board), halfmove_count(board.halfmoves()));
+        let ((key, check), halfmoves) = (position_identity(board), halfmove_count(board.halfmoves()));
         //a move that a descent first comes to as a repeat of its path takes its position's repeat node (Tree::child_node)
         let halfmoves = halfmoves | if repeats.is_some_and(|repeats| repeats.repeats(key, halfmoves)) { REPEATED } else { 0 };
         let repeats = repeat_filter(key, halfmoves);
@@ -956,13 +967,18 @@ impl SharedTree {
             Some(graph) => {
                 let entry = graph_key(key, u32::from(halfmoves));
                 let mut shard = graph.shard(entry).lock().expect("a table shard");
-                //a node with no reference left is dead: it is made again, and the entry now names the new one
-                match shard.get(&entry).copied().filter(|&shared| self.nodes.get(shared as usize).acquire()) {
-                    Some(shared) => shared as usize,
+                let named = shard.get(&entry).copied();
+                let anothers = named.is_some_and(|named| named.check != check);
+                //a node with no reference left is dead: it is made again, and the entry now names the new one. Another position's
+                //entry under the key keeps its node, and this one is in none
+                match named.filter(|named| !anothers && self.nodes.get(named.node as usize).acquire()) {
+                    Some(named) => named.node as usize,
                     None => {
                         let made = self.nodes.push(key);
                         self.nodes.get(made).set_halfmoves(halfmoves);
-                        if shard.insert(entry, made as u32).is_none() {
+                        if anothers {
+                            self.counts.key_clashes.fetch_add(1, Ordering::Relaxed);
+                        } else if shard.insert(entry, Named { node: made as u32, check }).is_none() {
                             graph.entries.fetch_add(1, Ordering::Relaxed);
                         }
                         made
@@ -1201,13 +1217,13 @@ impl SharedTree {
             }
             let mut after = board.clone();
             after.play_unchecked(self.edges.chess_move(edge).to_move(board));
-            let (key, halfmoves) = (position_key(&after), halfmove_count(after.halfmoves()));
+            let ((key, check), halfmoves) = (position_identity(&after), halfmove_count(after.halfmoves()));
             let entry = graph_key(key, u32::from(halfmoves));
             //the move's count of the node is taken under the shard's lock, as child_node takes it: a dead node is nobody's
             let known = {
                 let shard = graph.shard(entry).lock().expect("a table shard");
                 let visited = |known: &u32| self.nodes.get(*known as usize).visits() > 0 && self.nodes.get(*known as usize).acquire();
-                shard.get(&entry).copied().filter(visited)
+                shard.get(&entry).filter(|named| named.check == check).map(|named| named.node).filter(visited)
             };
             if let Some(known) = known {
                 let found = self.nodes.get(known as usize);
@@ -1974,8 +1990,9 @@ impl SharedTree {
             return Evaluated::AtOnce;
         }
         sort_moves_in_python_order(&walker.board, &mut moves);
+        let check = position_identity(&walker.board).1;
         //a hash collision would give another number of moves
-        let cached = walker.cache.and_then(|cache| cache.get(leaf_key, &mut walker.priors)).filter(|_| walker.priors.len() == moves.len());
+        let cached = walker.cache.and_then(|cache| cache.get(leaf_key, check, &mut walker.priors)).filter(|_| walker.priors.len() == moves.len());
         match cached {
             Some(value) => {
                 self.descent_over(walker);
@@ -1997,7 +2014,7 @@ impl SharedTree {
                 encode_board(&walker.board, walker.boards);
                 self.waiting.fetch_add(1, Ordering::AcqRel);
                 let (path, edges) = (walker.path.clone(), walker.edges.clone());
-                walker.call.leaves.push(PendingLeaf { path, edges, key: leaf_key, moves, turn: walker.board.turn() });
+                walker.call.leaves.push(PendingLeaf { path, edges, key: leaf_key, check, moves, turn: walker.board.turn() });
                 self.descent_over(walker);
                 Evaluated::Waits
             }
@@ -2038,7 +2055,7 @@ impl SharedTree {
         self.expand(node, &leaf.moves, logits);
         self.back_up(&leaf.path, &leaf.edges, f64::from(value), true);
         if let Some(cache) = cache.filter(|_| kept) {
-            cache.insert(leaf.key, logits, value);
+            cache.insert(leaf.key, leaf.check, logits, value);
         }
         self.waiting.fetch_sub(1, Ordering::AcqRel);
     }
@@ -2127,7 +2144,7 @@ impl SharedTree {
         let graph = tree.graph.as_ref().map(|graph| {
             let copy = SharedGraph::new();
             for (&entry, &id) in &graph.table {
-                copy.shard(entry).lock().expect("a table shard").insert(entry, id);
+                copy.shard(entry).lock().expect("a table shard").insert(entry, Named { node: id, check: graph.checks[id as usize] });
             }
             copy.entries.store(graph.table.len(), Ordering::Relaxed);
             copy
@@ -2231,10 +2248,14 @@ impl SharedTree {
                 priors.push(self.edges.prior(edges.clone(), edge));
             }
         }
-        let graph = self.graph.as_ref().map(|_| {
+        let graph = self.graph.as_ref().map(|graph| {
             let halfmoves: Vec<u16> = (0..count).map(|id| self.nodes.get(id).halfmoves()).collect();
-            let table = (0..count).map(|id| (graph_key(self.nodes.get(id).key(), u32::from(halfmoves[id])), id as u32)).collect();
-            Graph { table, halfmoves, held: None }
+            let entries: Vec<u64> = (0..count).map(|id| graph_key(self.nodes.get(id).key(), u32::from(halfmoves[id]))).collect();
+            let table = entries.iter().enumerate().map(|(id, &entry)| (entry, id as u32)).collect();
+            //a node's check is its entry's: a dead node's position is the one its entry was made over for
+            let named = |entry: u64| graph.shard(entry).lock().expect("a table shard").get(&entry).copied();
+            let checks = entries.iter().map(|&entry| named(entry).map_or(0, |named| named.check)).collect();
+            Graph { table, halfmoves, checks, held: None }
         });
         let (mut links, mut slots) = (vec![super::UNLINKED], Vec::new());
         let nodes = (0..count)

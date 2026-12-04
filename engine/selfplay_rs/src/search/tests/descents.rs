@@ -144,8 +144,9 @@ impl Tree {
             }
             sort_moves_in_python_order(&board, &mut legal_moves);
             let moves = legal_moves;
+            let check = position_identity(&board).1;
             //a hash collision would give another number of moves
-            match cache.and_then(|cache| cache.get(leaf_key)).filter(|answer| answer.priors.len() == moves.len()) {
+            match cache.and_then(|cache| cache.get(leaf_key, check)).filter(|answer| answer.priors.len() == moves.len()) {
                 Some(answer) => {
                     self.expand(node, &moves, answer.priors);
                     self.back_up(&path, &edges, f64::from(answer.value), 0);
@@ -153,7 +154,7 @@ impl Tree {
                 None => {
                     encode_board(&board, boards);
                     self.add_in_flight(&path, &edges, 1);
-                    let leaf = PendingLeaf { path: path.clone(), edges: edges.clone(), key: leaf_key, moves, turn: board.turn() };
+                    let leaf = PendingLeaf { path: path.clone(), edges: edges.clone(), key: leaf_key, check, moves, turn: board.turn() };
                     self.round_leaves(round.id).push_back(leaf);
                     gathered += 1;
                 }

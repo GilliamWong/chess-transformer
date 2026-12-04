@@ -187,9 +187,13 @@ impl SharedTree {
                     plan.fresh.links.write(link, record, place, next);
                 }
             }
-            if let Some(graph) = plan.graph {
+            if let (Some(graph), Some(old_graph)) = (plan.graph, &self.graph) {
                 let entry = graph_key(old.key(), u32::from(old.halfmoves()));
-                graph.shard(entry).lock().expect("a table shard").insert(entry, position as u32);
+                //the check comes from the old entry; a node in no entry (child_node: another position held its key) stays in none
+                let named = old_graph.shard(entry).lock().expect("a table shard").get(&entry).copied();
+                if let Some(named) = named.filter(|named| named.node == plan.order[position]) {
+                    graph.shard(entry).lock().expect("a table shard").insert(entry, Named { node: position as u32, ..named });
+                }
             }
         }
     }

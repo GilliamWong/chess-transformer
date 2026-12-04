@@ -277,6 +277,7 @@ fn assert_same_trees(old: &Tree, new: &Tree) {
     assert_eq!(old.graph.is_some(), new.graph.is_some(), "one tree with transpositions, the other without");
     if let (Some(old), Some(new)) = (&old.graph, &new.graph) {
         assert_same("fifty-move counts", &old.halfmoves, &new.halfmoves);
+        assert_same("checks", &old.checks, &new.checks);
         let table = |graph: &Graph| -> Vec<(u64, u32)> {
             let mut entries: Vec<(u64, u32)> = graph.table.iter().map(|(&entry, &node)| (entry, node)).collect();
             entries.sort_unstable();
@@ -588,7 +589,7 @@ fn the_cache_keeps_two_generations_and_turns_one_over_at_once() {
     let (mut slowest_turnover, mut room) = (std::time::Duration::ZERO, None);
     for key in 0..=3 * generation {
         let started = std::time::Instant::now();
-        cache.insert(key, &priors(key), key as f32);
+        cache.insert(key, key as u32, &priors(key), key as f32);
         let made = Some((cache.newer.priors.as_ptr(), cache.newer.priors.capacity(), cache.newer.places.capacity()));
         if key % generation == 0 {
             slowest_turnover = slowest_turnover.max(started.elapsed());
@@ -597,12 +598,14 @@ fn the_cache_keeps_two_generations_and_turns_one_over_at_once() {
             assert_eq!(made, room, "insert {key} regrew the newer generation");
         }
     }
-    cache.insert(3 * generation, &priors(7), 7.0);
+    cache.insert(3 * generation, 7, &priors(7), 7.0);
 
-    let found = |key: u64| cache.get(key).map(|answer| (answer.priors.to_vec(), answer.value));
+    let found = |key: u64| cache.get(key, key as u32).map(|answer| (answer.priors.to_vec(), answer.value));
     assert_eq!(found(2 * generation), Some((priors(2 * generation), (2 * generation) as f32)));
     assert_eq!(found(3 * generation - 1), Some((priors(3 * generation - 1), (3 * generation - 1) as f32)));
-    assert_eq!(found(3 * generation), Some((priors(7), 7.0)));
+    assert!(found(3 * generation).is_none(), "an answer given to a position with another check");
+    let found_seven = cache.get(3 * generation, 7).map(|answer| (answer.priors.to_vec(), answer.value));
+    assert_eq!(found_seven, Some((priors(7), 7.0)));
     assert_eq!(found(2 * generation - 1), None);
     assert!(slowest_turnover.as_millis() < 20, "a turnover took {slowest_turnover:?}");
 }
@@ -639,7 +642,7 @@ fn an_answer_that_is_no_number_leaves_equal_priors_or_a_draw_and_is_not_cached()
         let mut boards = Vec::new();
         tree.gather(&new_round(&tree, 0, 100, usize::MAX), &settings, None, Some(&network.cache), &mut boards);
         let leaf = &tree.round_leaves(0)[0];
-        let (key, first_move) = (leaf.key, network.move_ids.id(leaf.moves[0], leaf.turn));
+        let (key, check, first_move) = (leaf.key, leaf.check, network.move_ids.id(leaf.moves[0], leaf.turn));
         let answer = |column: usize| match column {
             ANSWER_WIDTH_LAST => value,
             _ if column == first_move => logit,
@@ -651,7 +654,7 @@ fn an_answer_that_is_no_number_leaves_equal_priors_or_a_draw_and_is_not_cached()
         assert_eq!((tree.nodes[0].visit_count, equal_priors), (1, equal), "{logit} {value}");
         assert!(moves.clone().all(|edge| tree.priors[edge].is_finite()), "{logit} {value}: priors {:?}", &tree.priors[moves.clone()]);
         assert_eq!(tree.nodes[0].value_sum, f64::from(1.0 - backed_up), "{logit} {value}");
-        assert!(network.cache.get(key).is_none(), "{logit} {value}: the answer is cached");
+        assert!(network.cache.get(key, check).is_none(), "{logit} {value}: the answer is cached");
     }
 }
 

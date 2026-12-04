@@ -255,7 +255,7 @@ fn a_shared_answer_that_is_no_number_leaves_equal_priors_or_a_draw_and_is_not_ca
         let (tree, network) = (shared_tree_after(START, &[]), SharedNetwork::new());
         let round = Round { id: 0, leaves: 1, simulations: 1, collisions: 0, visit_limit: 100, memory_limit: 1 << 30 };
         let queued = tree.gather(&round, &settings, None, Some(&network.cache), &mut Vec::new());
-        let (key, first_move) = (queued[0].key, network.move_ids.id(queued[0].moves[0], queued[0].turn));
+        let (key, check, first_move) = (queued[0].key, queued[0].check, network.move_ids.id(queued[0].moves[0], queued[0].turn));
         tree.queue(0, queued);
         let answer = |column: usize| match column {
             ANSWER_WIDTH_LAST => value,
@@ -274,7 +274,7 @@ fn a_shared_answer_that_is_no_number_leaves_equal_priors_or_a_draw_and_is_not_ca
         assert_eq!((root.visits(), tree.pending(), tree.reserved_bytes(), equal_priors), (1, 0, 0, equal), "{logit} {value}");
         assert!(root.edges().all(|edge| tree.prior(root, edge).is_finite()), "{logit} {value}");
         assert_eq!(root.value_sum(), f64::from(1.0 - backed_up), "{logit} {value}");
-        assert!(network.cache.get(key, &mut Vec::new()).is_none(), "{logit} {value}: the answer is cached");
+        assert!(network.cache.get(key, check, &mut Vec::new()).is_none(), "{logit} {value}: the answer is cached");
     }
 }
 
@@ -497,6 +497,107 @@ fn a_graphs_search_ends_within_its_memory_limit() {
     }
 }
 
+//positions that share a 64-bit key (TCEC game 54's "the moved piece", ~1% of long games): a move to one never takes the other's
+//node, whether a descent makes the move's node or a known pass links it, and every move leads to its own position
+#[test]
+fn a_position_whose_key_another_holds_gets_a_node_of_its_own() {
+    let settings = graph_settings(false);
+    for threads in [1, 4] {
+        let tree = graph_shared_tree_after(START, &[]);
+        search_on_threads(&tree, threads, 60, 1, 4, &settings, &SharedNetwork::new(), usize::MAX);
+        let root = tree.root();
+        let taken = root.edges().find_map(|edge| tree.child_index(root, edge)).expect("a move with a node");
+        let mut clashing = Vec::new();
+        for edge in root.edges().filter(|&edge| tree.child_index(root, edge).is_none()) {
+            let mut board = tree.board.clone();
+            board.play_unchecked(tree.chess_move(edge).to_move(&tree.board));
+            tree.forge_key_clash(&board, taken);
+            clashing.push(edge);
+        }
+        assert!(clashing.len() > 4, "{} moves without a node", clashing.len());
+        search_on_threads(&tree, threads, 20_000, 2, 16, &settings, &SharedNetwork::new(), usize::MAX);
+        tree.check_positions();
+        tree.check_refs();
+        assert!(clashing.iter().all(|&edge| tree.child_index(root, edge) != Some(taken)), "a move took another position's node");
+        assert!(tree.counts.key_clashes.load(Ordering::Relaxed) > 0, "no move came to a clashing entry");
+    }
+}
+
+//cargo test --release kept_graph_stress -- --ignored --nocapture: games played on a kept graph for STRESS_SECONDS (default 60) as Searches
+//plays them: each move searched by STRESS_THREADS calls in jitter, the root held then moved two plies, the rest freed by sweepers beside
+//the next search, and under STRESS_LIMIT_MB the freed room given out again; every tree audited after its search, positions first. It
+//looks for any other way than a key clash (above) to give a move another position's node. From TCEC game 54's position at its panic
+#[test]
+#[ignore]
+fn kept_graph_stress() {
+    const GAME_54: &str = "r7/8/5pkr/4p3/PpPpP1P1/1P4K1/5N2/R7 b - - 1 50";
+    let seconds = stress_setting("STRESS_SECONDS", 60.0f64);
+    let (threads, per_move) = (stress_setting("STRESS_THREADS", 8usize), stress_setting("STRESS_MOVE_VISITS", 30_000u32));
+    let memory_limit = stress_setting("STRESS_LIMIT_MB", 48usize) * 1_000_000;
+    let settings = graph_settings(true);
+    let network = SharedNetwork::new();
+    let started = Instant::now();
+    let (mut searches, mut games) = (0, 0);
+    while started.elapsed().as_secs_f64() < seconds {
+        let fen = [GAME_54, ROOKS, LOCKED_PAWNS, QUEEN_AND_PAWN, START][games % 5];
+        games += 1;
+        let mut tree = Arc::new(graph_shared_tree_after(fen, &[]));
+        for _ in 0..80 {
+            let target = tree.root().visits() + per_move;
+            search_on_threads(&tree, threads, target, 2, 16, &settings, &network, memory_limit);
+            tree.quiet(|| tree.close());
+            tree.join_sweepers();
+            tree.audit();
+            searches += 1;
+            let line: Vec<usize> = tree.principal_variation().into_iter().take(2).collect();
+            let follows = line.len() == 2
+                && tree.child(tree.child(tree.root(), line[0]).expect("a node"), line[1]).is_some_and(|node| node.has_edges() && node.proof().is_none());
+            if !follows {
+                break;
+            }
+            let mut owned = Arc::into_inner(tree).expect("the last owner");
+            owned.reopen();
+            owned.hold_root(memory_limit);
+            owned.move_root(&line);
+            owned.drop_stale_leaves(&settings, None);
+            if owned.gives_out_freed_room(memory_limit) && searches % 3 == 0 {
+                owned = owned.compact(2, None, memory_limit).unwrap_or(owned);
+            }
+            owned.begin_search();
+            tree = Arc::new(owned);
+            tree.start_sweepers(2);
+        }
+        tree.quiet(|| tree.close());
+        tree.join_sweepers();
+    }
+    println!("STRESS\t{games} games\t{searches} searches\t{threads} threads\t{per_move} visits a move\tlimit {memory_limit}");
+}
+
+fn stress_setting<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name).ok().map_or(default, |value| value.parse().unwrap_or_else(|_| panic!("{name}={value}: not a number")))
+}
+
+//Tree's a_position_whose_key_another_holds_gets_a_node_of_its_own
+#[test]
+fn a_trees_position_whose_key_another_holds_gets_a_node_of_its_own() {
+    let settings = graph_settings(false);
+    let mut tree = tree_for(START, &[], &settings);
+    search_in_flight(&mut tree, 60, 1, &settings, &mut Network::new(), gather_with(&settings, None));
+    let root = tree.root_index();
+    let taken = tree.nodes[root].edges().find_map(|edge| tree.child_index(root, edge)).expect("a move with a node");
+    let clashing: Vec<usize> = tree.nodes[root].edges().filter(|&edge| tree.child_index(root, edge).is_none()).collect();
+    assert!(clashing.len() > 4, "{} moves without a node", clashing.len());
+    for &edge in &clashing {
+        let mut board = tree.board.clone();
+        board.play_unchecked(tree.chess_move(edge).to_move(&tree.board));
+        let entry = graph_key(position_key(&board), u32::from(halfmove_count(board.halfmoves())));
+        tree.graph.as_mut().expect("the graph").table.insert(entry, taken as u32);
+    }
+    search_in_flight(&mut tree, 20_000, 2, &settings, &mut Network::new(), gather_with(&settings, None));
+    assert!(clashing.iter().all(|&edge| tree.child_index(root, edge) != Some(taken)), "a move took another position's node");
+    SharedTree::from_tree(&tree).check_positions();
+}
+
 //a call far from the limit descends without reserving room, and one near it reserves for every descent: the search is the same
 //either way, and many calls at once together stay within the limit
 #[test]
@@ -528,8 +629,8 @@ fn the_shared_cache_gives_back_what_threads_put_in() {
                 let mut found = Vec::new();
                 for turn in 0..5_000u64 {
                     let key = mix(turn * 4 + worker);
-                    cache.insert(key, &priors(key), key as f32);
-                    let value = cache.get(key, &mut found).expect("the answer just inserted");
+                    cache.insert(key, key as u32, &priors(key), key as f32);
+                    let value = cache.get(key, key as u32, &mut found).expect("the answer just inserted");
                     assert_eq!((found.clone(), value), (priors(key), key as f32));
                 }
             });
@@ -538,11 +639,13 @@ fn the_shared_cache_gives_back_what_threads_put_in() {
     let mut found = Vec::new();
     for key in 0..4 * 5_000u64 {
         let key = mix(key);
-        assert_eq!(cache.get(key, &mut found), Some(key as f32));
+        assert_eq!(cache.get(key, key as u32, &mut found), Some(key as f32));
         assert_eq!(found, priors(key));
+        //another position with the key is not given this one's answer
+        assert_eq!(cache.get(key, !(key as u32), &mut found), None);
     }
     cache.clear();
-    assert!(cache.get(mix(0), &mut found).is_none());
+    assert!(cache.get(mix(0), mix(0) as u32, &mut found).is_none());
 }
 
 fn edges_of(tree: &SharedTree, line: &[PackedMove]) -> Vec<usize> {
