@@ -101,6 +101,8 @@ impl SharedTree {
             full: AtomicBool::new(self.is_full()),
             solid_threshold: self.solid_threshold,
             solid_batch: self.solid_batch,
+            //the copy's nodes in no entry are still in none (copy_stretch)
+            counts: Alone(Counts { key_clashes: AtomicU64::new(self.counts.key_clashes.load(Ordering::Relaxed)), ..Counts::default() }),
             ..SharedTree::with_arenas(self.board.clone(), self.keys.clone(), 0, nodes, edges, links, graph)
         })
     }

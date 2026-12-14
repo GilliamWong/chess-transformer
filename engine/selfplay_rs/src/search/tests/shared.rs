@@ -520,7 +520,29 @@ fn a_position_whose_key_another_holds_gets_a_node_of_its_own() {
         tree.check_refs();
         assert!(clashing.iter().all(|&edge| tree.child_index(root, edge) != Some(taken)), "a move took another position's node");
         assert!(tree.counts.key_clashes.load(Ordering::Relaxed) > 0, "no move came to a clashing entry");
+        let copy = tree.compact(2, None, usize::MAX).expect("a copy without a memory limit");
+        copy.check_positions();
+        copy.check_refs();
     }
+}
+
+//a node's moves are held against its position's, not its key alone: two positions with one key differ in nothing else, and a move
+//without a node leads to no key to look at
+#[test]
+fn an_audit_finds_a_node_that_holds_another_positions_move() {
+    let settings = graph_settings(false);
+    let mut tree = tree_for(START, &[], &settings);
+    search_in_flight(&mut tree, 2_000, 1, &settings, &mut Network::new(), gather_with(&settings, None));
+    SharedTree::from_tree(&tree).check_positions();
+    let root = tree.root_index();
+    let children: Vec<usize> = tree.nodes[root].edges().filter_map(|edge| tree.child_index(root, edge)).collect();
+    let without_a_node = |&child: &usize| tree.nodes[child].edges().find(|&edge| tree.child_index(child, edge).is_none()).map(|edge| (child, edge));
+    let (child, edge) = children.iter().find_map(without_a_node).expect("a move without a node");
+    let another = tree.nodes[child].edges().find(|&another| another != edge).expect("another move");
+    tree.moves[edge] = tree.moves[another];
+    let shared = SharedTree::from_tree(&tree);
+    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shared.check_positions())).expect_err("the audit missed it");
+    assert!(found.downcast_ref::<String>().is_some_and(|message| message.contains("another position's moves")));
 }
 
 //cargo test --release kept_graph_stress -- --ignored --nocapture: games played on a kept graph for STRESS_SECONDS (default 60) as Searches

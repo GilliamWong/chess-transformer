@@ -138,9 +138,10 @@ impl SharedTree {
     }
 
     //every move the root reaches leads to the node of the position it plays to: the node's key, and with transpositions its
-    //fifty-move count, are the board's after the move. A node of another position under the move (a key two positions shared:
-    //TCEC game 54's "the moved piece") breaks it
+    //fifty-move count, are the board's after the move, and so are the moves it holds. A node of another position under the move
+    //(TCEC game 54's "the moved piece") breaks it, by its moves alone when the two positions share the key
     pub fn check_positions(&self) {
+        assert!(self.holds_moves_of(self.root(), &self.board), "the root holds another position's moves");
         let mut seen = HashSet::from([self.root]);
         let mut queue = VecDeque::from([(self.root, self.board.clone())]);
         while let Some((id, board)) = queue.pop_front() {
@@ -154,11 +155,21 @@ impl SharedTree {
                 if self.graph.is_some() {
                     assert_eq!(self.nodes.get(child).halfmoves() & !REPEATED, halfmove_count(after.halfmoves()), "{what}: its count");
                 }
+                assert!(self.holds_moves_of(self.nodes.get(child), &after), "{what}: it holds another position's moves");
                 if seen.insert(child) {
                     queue.push_back((child, after));
                 }
             }
         }
+    }
+
+    //whether the moves the node holds, if it was expanded, are the position's legal ones
+    fn holds_moves_of(&self, node: &Node, board: &Chess) -> bool {
+        let mut held: Vec<u16> = node.edges().map(|edge| self.edges.chess_move(edge).bits()).collect();
+        let mut legal: Vec<u16> = board.legal_moves().into_iter().map(|chess_move| PackedMove::new(chess_move).bits()).collect();
+        held.sort_unstable();
+        legal.sort_unstable();
+        held.is_empty() || held == legal
     }
 
     //the entry of `board`'s position made to name `node` of another position, with that node's check: the table as a 64-bit key
