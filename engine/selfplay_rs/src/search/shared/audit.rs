@@ -4,7 +4,7 @@
 use super::arena::units;
 use super::*;
 use crate::search::{Node as TreeNode, UNLINKED, link_up};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 //what a tree holds: nodes, edges, lists' links (not link 0) and solid slots
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -127,12 +127,62 @@ impl SharedTree {
     }
 
     //the audits of a tree that a search has left and no thread works in, whatever network evaluated it: the references and the
-    //arenas (check_refs), the counts of what waits (assert_waiting_counts) and what the moves hold against their nodes
-    //(check_moves). Each panics with what it found. Returns the nodes and the moves that check_moves looked at
+    //arenas (check_refs), the counts of what waits (assert_waiting_counts), the moves' nodes' positions (check_positions) and what
+    //the moves hold against their nodes (check_moves). Each panics with what it found. Returns the nodes and the moves that
+    //check_moves looked at
     pub fn audit(&self) -> (usize, usize) {
         self.check_refs();
         self.assert_waiting_counts();
+        self.check_positions();
         self.check_moves()
+    }
+
+    //every move the root reaches leads to the node of the position it plays to: the node's key, and with transpositions its
+    //fifty-move count, are the board's after the move, and so are the moves it holds. A node of another position under the move
+    //(TCEC game 54's "the moved piece") breaks it, by its moves alone when the two positions share the key
+    pub fn check_positions(&self) {
+        assert!(self.holds_moves_of(self.root(), &self.board), "the root holds another position's moves");
+        let mut seen = HashSet::from([self.root]);
+        let mut queue = VecDeque::from([(self.root, self.board.clone())]);
+        while let Some((id, board)) = queue.pop_front() {
+            let node = self.nodes.get(id);
+            for (place, link) in self.links.linked(node) {
+                let (edge, child) = (node.edges().start + place, self.links.child(link) as usize);
+                let mut after = board.clone();
+                after.play_unchecked(self.edges.chess_move(edge).to_move(&board));
+                let what = format!("node {id}'s move {place} to node {child}, from {}", board.board());
+                assert_eq!(self.nodes.get(child).key(), position_key(&after), "{what}: another position's node");
+                if self.graph.is_some() {
+                    assert_eq!(self.nodes.get(child).halfmoves() & !REPEATED, halfmove_count(after.halfmoves()), "{what}: its count");
+                }
+                assert!(self.holds_moves_of(self.nodes.get(child), &after), "{what}: it holds another position's moves");
+                if seen.insert(child) {
+                    queue.push_back((child, after));
+                }
+            }
+        }
+    }
+
+    //whether the moves the node holds, if it was expanded, are the position's legal ones
+    fn holds_moves_of(&self, node: &Node, board: &Chess) -> bool {
+        let mut held: Vec<u16> = node.edges().map(|edge| self.edges.chess_move(edge).bits()).collect();
+        let mut legal: Vec<u16> = board.legal_moves().into_iter().map(|chess_move| PackedMove::new(chess_move).bits()).collect();
+        held.sort_unstable();
+        legal.sort_unstable();
+        held.is_empty() || held == legal
+    }
+
+    //the entry of `board`'s position made to name `node` of another position, with that node's check: the table as a 64-bit key
+    //both positions had would leave it
+    pub fn forge_key_clash(&self, board: &Chess, node: usize) {
+        let graph = self.graph.as_ref().expect("a tree with transpositions");
+        let of = self.nodes.get(node);
+        let own = graph_key(of.key(), u32::from(of.halfmoves()));
+        let named = graph.shard(own).lock().expect("a table shard").get(&own).copied().expect("the node's entry");
+        let entry = graph_key(position_key(board), u32::from(halfmove_count(board.halfmoves())));
+        if graph.shard(entry).lock().expect("a table shard").insert(entry, named).is_none() {
+            graph.entries.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     //with transpositions, for every node the root reaches: a move has no more visits than its node; a visited move's mean is a
@@ -257,18 +307,21 @@ impl SharedTree {
             for shard in graph.shards.iter() {
                 let shard = shard.lock().expect("a table shard");
                 entries += shard.len();
-                for (&entry, &id) in shard.iter() {
+                for (&entry, &Named { node: id, .. }) in shard.iter() {
                     assert!(!freed.contains(&id), "an entry of {entry:x} names the freed node {id}");
                 }
             }
             assert_eq!(entries, graph.entries.load(Ordering::Relaxed), "the table's entries");
+            //a node made for a position whose key another position's entry held is in no entry (child_node)
+            let clashed = self.counts.key_clashes.load(Ordering::Relaxed) > 0;
             for &id in &alive {
                 let node = self.nodes.get(id);
                 let entry = graph_key(node.key(), u32::from(node.halfmoves()));
-                let named = graph.shard(entry).lock().expect("a table shard").get(&entry).copied();
+                let named = graph.shard(entry).lock().expect("a table shard").get(&entry).map(|named| named.node);
                 match (node.references(), named) {
                     (0, Some(_)) => {}
                     (_, Some(named)) if named as usize == id => {}
+                    _ if clashed => {}
                     (references, named) => panic!("node {id} with {references} references, its entry names {named:?}"),
                 }
             }
@@ -362,9 +415,12 @@ impl SharedTree {
             node_keys.push(node.key());
             halfmoves.push(node.halfmoves());
         }
-        let graph = self.graph.as_ref().map(|_| {
-            let table = node_keys.iter().zip(&halfmoves).enumerate().map(|(number, (&key, &count))| (graph_key(key, u32::from(count)), number as u32));
-            Graph { table: table.collect(), halfmoves, held: None }
+        let graph = self.graph.as_ref().map(|graph| {
+            let entries: Vec<u64> = node_keys.iter().zip(&halfmoves).map(|(&key, &count)| graph_key(key, u32::from(count))).collect();
+            let table = entries.iter().enumerate().map(|(number, &entry)| (entry, number as u32)).collect();
+            let named = |entry: u64| graph.shard(entry).lock().expect("a table shard").get(&entry).copied();
+            let checks = entries.iter().map(|&entry| named(entry).map_or(0, |named| named.check)).collect();
+            Graph { table, halfmoves, checks, held: None }
         });
         Tree {
             board: self.board.clone(),

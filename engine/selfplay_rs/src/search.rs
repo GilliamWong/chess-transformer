@@ -1,7 +1,7 @@
 //mcts.py's search operation for operation: a round of one leaf is exactly mcts.py's
 use crate::rules::{
-    FIFTY_MOVE_PLIES, MoveIds, PackedMove, Tables, encode_board, game_result, one_short_of_threefold, position_key,
-    sort_moves_in_python_order,
+    FIFTY_MOVE_PLIES, MoveIds, PackedMove, Tables, encode_board, game_result, one_short_of_threefold, position_identity,
+    position_key, sort_moves_in_python_order,
 };
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Gamma};
@@ -234,6 +234,7 @@ pub struct PendingLeaf {
     pub path: Vec<usize>,
     pub edges: Vec<usize>,
     pub key: u64,
+    pub check: u32, //its position_identity check, which its answer is cached with
     pub moves: MoveList,
     pub turn: Color,
 }
@@ -327,19 +328,28 @@ pub fn repeat_filter(key: u64, halfmoves: u16) -> u8 {
 struct Graph {
     table: KeyMap<u32>,
     halfmoves: Vec<u16>,
+    //each node's position_identity check, which a table hit must match; a node of a position whose key another's entry holds is
+    //in no entry
+    checks: Vec<u32>,
     //the root a line is about to be played from, if it is held (Tree::hold_root)
     held: Option<u32>,
 }
 
 impl Graph {
-    fn new(root_key: u64, root_halfmoves: u32) -> Graph {
+    fn new(root: &Chess) -> Graph {
+        let ((key, check), halfmoves) = (position_identity(root), root.halfmoves());
         let mut table = KeyMap::default();
-        table.insert(graph_key(root_key, root_halfmoves), 0);
-        Graph { table, halfmoves: vec![halfmove_count(root_halfmoves)], held: None }
+        table.insert(graph_key(key, halfmoves), 0);
+        Graph { table, halfmoves: vec![halfmove_count(halfmoves)], checks: vec![check], held: None }
+    }
+
+    //the node of the position, if the table holds it
+    fn node(&self, key: u64, check: u32, halfmoves: u32) -> Option<u32> {
+        self.table.get(&graph_key(key, halfmoves)).copied().filter(|&node| self.checks[node as usize] == check)
     }
 
     fn bytes(&self) -> usize {
-        self.table.capacity() * TABLE_ENTRY_BYTES + self.halfmoves.capacity() * size_of::<u16>()
+        self.table.capacity() * TABLE_ENTRY_BYTES + self.halfmoves.capacity() * size_of::<u16>() + self.checks.capacity() * size_of::<u32>()
     }
 }
 
@@ -351,16 +361,27 @@ const HELD_SHARE: usize = 8;
 
 const PRIORS_A_POSITION: usize = 40;
 
+//where a generation keeps a position's answer: its priors' start and count, its value, and its position_identity check, which a
+//hit must match (a key two positions share would give one the other's answer). 16 bytes, as a usize start alone took
+#[derive(Clone, Copy)]
+struct Place {
+    start: u32,
+    check: u32,
+    value: f32,
+    count: u16,
+}
+
 #[derive(Default)]
 struct Generation {
-    places: KeyMap<(usize, u16, f32)>,
+    places: KeyMap<Place>,
     priors: Vec<f32>,
 }
 
 impl Generation {
-    fn get(&self, key: u64) -> Option<Answer<'_>> {
-        let &(start, count, value) = self.places.get(&key)?;
-        Some(Answer { priors: &self.priors[start..start + usize::from(count)], value })
+    fn get(&self, key: u64, check: u32) -> Option<Answer<'_>> {
+        let place = self.places.get(&key).filter(|place| place.check == check)?;
+        let start = place.start as usize;
+        Some(Answer { priors: &self.priors[start..start + usize::from(place.count)], value: place.value })
     }
 
     fn clear(&mut self) {
@@ -383,8 +404,8 @@ impl Cache {
         Cache { newer: Generation::default(), older: Generation::default(), generation: positions.div_ceil(2), hits: AtomicU64::new(0) }
     }
 
-    fn get(&self, key: u64) -> Option<Answer<'_>> {
-        let answer = self.newer.get(key).or_else(|| self.older.get(key))?;
+    fn get(&self, key: u64, check: u32) -> Option<Answer<'_>> {
+        let answer = self.newer.get(key, check).or_else(|| self.older.get(key, check))?;
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(answer)
     }
@@ -393,8 +414,9 @@ impl Cache {
         self.hits.load(Ordering::Relaxed)
     }
 
-    fn insert(&mut self, key: u64, priors: &[f32], value: f32) {
-        if self.newer.places.len() >= self.generation {
+    fn insert(&mut self, key: u64, check: u32, priors: &[f32], value: f32) {
+        //full at its positions, or before its priors' starts would pass a u32
+        if self.newer.places.len() >= self.generation || self.newer.priors.len() + priors.len() > u32::MAX as usize {
             std::mem::swap(&mut self.older, &mut self.newer);
             self.newer.clear();
         }
@@ -402,7 +424,8 @@ impl Cache {
             self.newer.places.reserve(self.generation);
             self.newer.priors.reserve(self.generation * PRIORS_A_POSITION);
         }
-        self.newer.places.insert(key, (self.newer.priors.len(), priors.len() as u16, value));
+        let place = Place { start: self.newer.priors.len() as u32, check, value, count: priors.len() as u16 };
+        self.newer.places.insert(key, place);
         self.newer.priors.extend_from_slice(priors);
     }
 
@@ -572,8 +595,7 @@ impl Tree {
 
     pub fn with_transpositions(mut self, transpositions: bool) -> Tree {
         assert_eq!(self.nodes.len(), 1, "transpositions from a tree's start");
-        let root_key = self.node_keys[0];
-        self.graph = transpositions.then(|| Graph::new(root_key, self.board.halfmoves()));
+        self.graph = transpositions.then(|| Graph::new(&self.board));
         self
     }
 
@@ -587,7 +609,7 @@ impl Tree {
         if memory_limit == usize::MAX {
             return true;
         }
-        let graph_node_bytes = if self.graph.is_some() { size_of::<u16>() } else { 0 };
+        let graph_node_bytes = if self.graph.is_some() { size_of::<u16>() + size_of::<u32>() } else { 0 };
         let node_bytes = size_of::<Node>() + size_of::<u64>() + graph_node_bytes;
         let Some(nodes) =
             grown_capacity(self.nodes.capacity().min(self.node_keys.capacity()), self.nodes.len() + 1, node_bytes, self.spare_bytes())
@@ -606,6 +628,7 @@ impl Tree {
         reserve_to(&mut self.links, links);
         if let Some(graph) = &mut self.graph {
             reserve_to(&mut graph.halfmoves, nodes);
+            reserve_to(&mut graph.checks, nodes);
         }
         //the table doubles when full, its new room made while the old is held
         if let Some(graph) = &self.graph
@@ -800,8 +823,8 @@ impl Tree {
             }
             let mut after = board.clone();
             after.play_unchecked(self.moves[edge].to_move(board));
-            let (key, halfmoves) = (position_key(&after), after.halfmoves());
-            let known = self.graph.as_ref().and_then(|graph| graph.table.get(&graph_key(key, halfmoves)).copied());
+            let ((key, check), halfmoves) = (position_identity(&after), after.halfmoves());
+            let known = self.graph.as_ref().and_then(|graph| graph.node(key, check, halfmoves));
             if let Some(child) = known.filter(|&child| self.nodes[child as usize].visit_count > 0) {
                 let found = &self.nodes[child as usize];
                 let slot = Slot {
@@ -1174,14 +1197,16 @@ impl Tree {
         if link != NO_LINK && self.link_child(link) != NO_NODE {
             return (self.link_child(link) as usize, link);
         }
-        let key = position_key(board);
+        let (key, check) = position_identity(board);
         let count = halfmove_count(board.halfmoves()) | if repeat { REPEATED } else { 0 };
-        let shared = self.graph.as_ref().and_then(|graph| graph.table.get(&graph_key(key, u32::from(count))).copied());
+        let shared = self.graph.as_ref().and_then(|graph| graph.node(key, check, u32::from(count)));
         let child = shared.unwrap_or_else(|| {
             let child = self.nodes.len() as u32;
             if let Some(graph) = &mut self.graph {
                 graph.halfmoves.push(count);
-                graph.table.insert(graph_key(key, u32::from(count)), child);
+                graph.checks.push(check);
+                //an entry of another position with the key keeps its node
+                graph.table.entry(graph_key(key, u32::from(count))).or_insert(child);
             }
             self.nodes.push(Node::new());
             self.node_keys.push(key);
@@ -1567,8 +1592,9 @@ impl Tree {
         }
         sort_moves_in_python_order(board, &mut legal_moves);
         let moves = legal_moves;
+        let check = position_identity(board).1;
         //a hash collision would give another number of moves
-        match gathering.cache.and_then(|cache| cache.get(leaf_key)).filter(|answer| answer.priors.len() == moves.len()) {
+        match gathering.cache.and_then(|cache| cache.get(leaf_key, check)).filter(|answer| answer.priors.len() == moves.len()) {
             Some(answer) => {
                 self.expand(node, &moves, answer.priors);
                 self.back_up(&gathering.path, &gathering.edges, f64::from(answer.value), 0);
@@ -1581,6 +1607,7 @@ impl Tree {
                     path: gathering.path.clone(),
                     edges: gathering.edges.clone(),
                     key: leaf_key,
+                    check,
                     moves,
                     turn: board.turn(),
                 };
@@ -1640,7 +1667,7 @@ impl Tree {
         self.expand(node, &leaf.moves, &priors);
         self.back_up(&leaf.path, &leaf.edges, f64::from(value), 1);
         if let Some(cache) = cache.filter(|_| kept) {
-            cache.insert(leaf.key, &priors, value);
+            cache.insert(leaf.key, leaf.check, &priors, value);
         }
         self.logits = priors;
     }
@@ -2146,7 +2173,7 @@ impl Tree {
             self.full = false;
             self.root = 0;
             if self.graph.is_some() {
-                self.graph = Some(Graph::new(self.node_keys[0], self.board.halfmoves()));
+                self.graph = Some(Graph::new(&self.board));
             }
         }
     }
@@ -2401,6 +2428,7 @@ impl Tree {
         let mut nodes = Vec::with_capacity(node_room);
         let mut node_keys = Vec::with_capacity(node_room);
         let mut halfmoves = Vec::with_capacity(node_room);
+        let mut checks = Vec::with_capacity(node_room);
         let (mut moves, mut priors) = (Vec::with_capacity(edge_room), Vec::with_capacity(edge_room));
         let (mut links, mut slots) = (Vec::with_capacity(self.links.len()), Vec::with_capacity(self.slots.len()));
         links.push(UNLINKED);
@@ -2425,6 +2453,7 @@ impl Tree {
             node.set_edges(moves.len(), edges.len());
             node_keys.push(self.node_keys[old]);
             halfmoves.push(graph.halfmoves[old]);
+            checks.push(graph.checks[old]);
             moves.extend_from_slice(&self.moves[edges.clone()]);
             priors.extend_from_slice(&self.priors[edges]);
             children.clear();
@@ -2448,9 +2477,9 @@ impl Tree {
             if aborted(node, abort) {
                 return None;
             }
-            table.insert(graph_key(key, u32::from(count)), node as u32);
+            table.entry(graph_key(key, u32::from(count))).or_insert(node as u32);
         }
-        self.graph = Some(Graph { table, halfmoves, held: None });
+        self.graph = Some(Graph { table, halfmoves, checks, held: None });
         self.root = 0;
         Some(self.replace_vectors(nodes, node_keys, moves, priors, links, slots))
     }

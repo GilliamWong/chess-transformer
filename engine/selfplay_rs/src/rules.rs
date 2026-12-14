@@ -1,10 +1,10 @@
 use shakmaty::uci::UciMove;
-use shakmaty::zobrist::Zobrist64;
+use shakmaty::zobrist::{Zobrist64, Zobrist128};
 use shakmaty::{CastlingSide, Chess, Color, EnPassantMode, File, Move, MoveList, Position, Role, Square};
 use shakmaty_syzygy::filesystem::MmapFilesystem;
 use shakmaty_syzygy::{SyzygyError, Tablebase, Wdl};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub const TOKENS_PER_BOARD: usize = 70;
 //encoding.py's token offsets
@@ -19,6 +19,14 @@ pub const FIFTY_MOVE_PLIES: u32 = 100;
 //python-chess's _transposition_key as a zobrist hash: en passant only counts when the capture is legal
 pub fn position_key(board: &Chess) -> u64 {
     board.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0
+}
+
+//position_key and 32 more bits of the position's hash that it does not hold (shakmaty's 64-bit values are the low halves of its
+//128-bit ones). A graph's table checks them on a hit: positions that share a 64-bit key, ~1% of long games with ~1e8 positions held,
+//would otherwise share a node and play one's moves on the other's board
+pub fn position_identity(board: &Chess) -> (u64, u32) {
+    let hash = board.zobrist_hash::<Zobrist128>(EnPassantMode::Legal).0;
+    (hash as u64, (hash >> 64) as u32)
 }
 
 fn after(board: &Chess, chess_move: Move) -> Chess {
@@ -229,6 +237,7 @@ pub struct Tables {
     tablebase: Tablebase<Chess>,
     pieces: usize,
     failures: AtomicUsize,
+    hits: AtomicU64, //the searches' probes the tables answered, uci's tbhits
 }
 
 impl Tables {
@@ -247,7 +256,7 @@ impl Tables {
                 }
             }
         }
-        Ok(Tables { tablebase, pieces, failures: AtomicUsize::new(0) })
+        Ok(Tables { tablebase, pieces, failures: AtomicUsize::new(0), hits: AtomicU64::new(0) })
     }
 
     pub fn covers(&self, board: &Chess) -> bool {
@@ -266,12 +275,19 @@ impl Tables {
     //the tables' score for a search: none after a failed probe, so that the network scores the position (as lc0 does); the first is said
     fn search_score(&self, board: &Chess, draw: f64) -> Option<f64> {
         self.score(board, draw)
+            .inspect(|_| {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            })
             .inspect_err(|error| {
                 if self.failures.fetch_add(1, Ordering::Relaxed) == 0 {
                     eprintln!("syzygy tables: {error}; the positions they fail on are searched without them");
                 }
             })
             .ok()
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -367,5 +383,16 @@ mod tests {
             }
         }
         assert!(kinds.iter().all(|&kind| kind > 0), "{kinds:?}");
+    }
+
+    //position_identity's key is position_key, and its check is not: the graph tables hold both and compare the check
+    #[test]
+    fn a_positions_identity_is_its_key_and_another_check() {
+        for fen in POSITIONS {
+            let board: Chess = fen.parse::<Fen>().expect("a fen").into_position(CastlingMode::Standard).expect("a position");
+            let (key, check) = position_identity(&board);
+            assert_eq!(key, position_key(&board));
+            assert_ne!(check, key as u32);
+        }
     }
 }

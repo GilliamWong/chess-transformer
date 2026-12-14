@@ -17,8 +17,9 @@ impl SharedCache {
     pub fn from_cache(cache: &Cache, positions: usize) -> SharedCache {
         let shared = SharedCache::new(positions);
         for generation in [&cache.older, &cache.newer] {
-            for (&key, &(start, count, value)) in &generation.places {
-                shared.insert(key, &generation.priors[start..start + usize::from(count)], value);
+            for (&key, place) in &generation.places {
+                let start = place.start as usize;
+                shared.insert(key, place.check, &generation.priors[start..start + usize::from(place.count)], place.value);
             }
         }
         shared
@@ -31,8 +32,9 @@ impl SharedCache {
         for shard in &self.shards {
             let shard = shard.lock().expect("a cache shard");
             for generation in [&shard.older, &shard.newer] {
-                for (&key, &(start, count, value)) in &generation.places {
-                    copy.insert(key, &generation.priors[start..start + usize::from(count)], value);
+                for (&key, place) in &generation.places {
+                    let start = place.start as usize;
+                    copy.insert(key, place.check, &generation.priors[start..start + usize::from(place.count)], place.value);
                 }
             }
         }
@@ -43,16 +45,17 @@ impl SharedCache {
         self.shards[(key >> (64 - SHARD_BITS)) as usize].lock().expect("a cache shard")
     }
 
-    pub fn get(&self, key: u64, priors: &mut Vec<f32>) -> Option<f32> {
+    //the answer of the position of `key` and `check` (position_identity)
+    pub fn get(&self, key: u64, check: u32, priors: &mut Vec<f32>) -> Option<f32> {
         let shard = self.shard(key);
-        let answer = shard.get(key)?;
+        let answer = shard.get(key, check)?;
         priors.clear();
         priors.extend_from_slice(answer.priors);
         Some(answer.value)
     }
 
-    pub fn insert(&self, key: u64, priors: &[f32], value: f32) {
-        self.shard(key).insert(key, priors, value);
+    pub fn insert(&self, key: u64, check: u32, priors: &[f32], value: f32) {
+        self.shard(key).insert(key, check, priors, value);
     }
 
     pub fn hits(&self) -> u64 {

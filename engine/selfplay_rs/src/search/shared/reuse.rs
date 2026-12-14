@@ -58,7 +58,8 @@ impl SharedTree {
     fn prove_the_games_third_times(&mut self, settings: &SearchSettings) {
         let Some(graph) = &self.graph else { return };
         let halfmoves = self.board.halfmoves();
-        let node_of = |entry: u64| graph.shard(entry).lock().expect("a table shard").get(&entry).copied();
+        //by key alone: the game's positions keep no check, and a key another position shares among ~100 of them is ~1e-9 a game
+        let node_of = |entry: u64| graph.shard(entry).lock().expect("a table shard").get(&entry).map(|named| named.node);
         //the position's ordinary nodes and its repeat nodes (Tree's)
         let counts = (halfmoves + 1..FIFTY_MOVE_PLIES).flat_map(|count| [count, count | u32::from(REPEATED)]);
         let nodes_of = |key| counts.clone().filter_map(move |count| node_of(graph_key(key, count)));

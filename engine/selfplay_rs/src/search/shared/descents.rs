@@ -267,8 +267,9 @@ impl SharedTree {
                 continue;
             }
             sort_moves_in_python_order(&board, &mut moves);
+            let check = position_identity(&board).1;
             //a hash collision would give another number of moves
-            let cached = cache.and_then(|cache| cache.get(leaf_key, &mut priors)).filter(|_| priors.len() == moves.len());
+            let cached = cache.and_then(|cache| cache.get(leaf_key, check, &mut priors)).filter(|_| priors.len() == moves.len());
             match cached {
                 Some(value) => {
                     give_back();
@@ -285,7 +286,7 @@ impl SharedTree {
                     }
                     encode_board(&board, boards);
                     self.waiting.fetch_add(1, Ordering::AcqRel);
-                    call.leaves.push(PendingLeaf { path: path.clone(), edges: edges.clone(), key: leaf_key, moves, turn: board.turn() });
+                    call.leaves.push(PendingLeaf { path: path.clone(), edges: edges.clone(), key: leaf_key, check, moves, turn: board.turn() });
                     give_back();
                 }
             }
