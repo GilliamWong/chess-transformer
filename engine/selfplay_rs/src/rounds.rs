@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 const HOST_TO_DEVICE: i32 = 1;
 const DEVICE_TO_HOST: i32 = 2;
 
+//a cuda call's failure: unlike a panic in the search, it may have left the gpu, and every network on it, unusable
+pyo3::create_exception!(selfplay_rs, CudaError, PyRuntimeError);
+
 //the cuda runtime's functions by address; pointers travel as usize, as on 64-bit targets
 type SetDevice = unsafe extern "C" fn(i32) -> i32;
 type Memcpy = unsafe extern "C" fn(usize, usize, usize, i32, usize) -> i32;
@@ -60,7 +63,7 @@ impl CudaCalls {
         }
         //SAFETY: the runtime's strings are static
         let text = unsafe { CStr::from_ptr((self.error_string)(error)) }.to_string_lossy().into_owned();
-        Err(PyRuntimeError::new_err(format!("{what}: cuda error {error}, {text}")))
+        Err(CudaError::new_err(format!("{what}: cuda error {error}, {text}")))
     }
 }
 
@@ -89,6 +92,8 @@ struct Network {
     blocking_wait: bool,
     lanes: Vec<Lane>,
     cpu: Option<usize>,
+    //one of its cuda calls failed: the network, and maybe its gpu, is not to be searched with again
+    broken: bool,
 }
 
 fn item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
@@ -124,7 +129,7 @@ impl Network {
         if let Some(cpu) = cpu.filter(|cpu| !affinity::allowed().contains(cpu)) {
             return Err(PyValueError::new_err(format!("cpu {cpu} is not one this process may run on: {:?}", affinity::allowed())));
         }
-        Ok(Network { device, blocking_wait: item(network, "blocking_wait")?.extract()?, lanes, cpu })
+        Ok(Network { device, blocking_wait: item(network, "blocking_wait")?.extract()?, lanes, cpu, broken: false })
     }
 
     fn free_lane(&self) -> PyResult<usize> {
@@ -132,39 +137,48 @@ impl Network {
     }
 
     fn launch(&mut self, calls: &CudaCalls, index: usize, count: usize) -> PyResult<usize> {
-        let lane = &mut self.lanes[index];
+        let (device, lane) = (self.device, &mut self.lanes[index]);
         let graph = lane
             .graphs
             .iter()
             .position(|&(size, _, _)| size >= count)
             .ok_or_else(|| PyValueError::new_err(format!("no graph holds {count} boards")))?;
         //SAFETY: the handles are the live lane's (RoundLoop keeps the network), the rows written fit the buffers
-        unsafe {
-            calls.check((calls.set_device)(self.device), "the lane's device")?;
-            calls.check((calls.memcpy)(lane.rows, lane.rows_host, count * LEAN_ROW, HOST_TO_DEVICE, lane.stream), "the boards' copy")?;
-            lane.pending = true;
-            calls.check((calls.graph_launch)(lane.graphs[graph].1, lane.stream), "the graph's launch")?;
-            calls.check((calls.event_record)(lane.done, lane.stream), "the batch's event")?;
-        }
-        Ok(graph)
+        let launched = unsafe {
+            (|| {
+                calls.check((calls.set_device)(device), "the lane's device")?;
+                calls.check((calls.memcpy)(lane.rows, lane.rows_host, count * LEAN_ROW, HOST_TO_DEVICE, lane.stream), "the boards' copy")?;
+                lane.pending = true;
+                calls.check((calls.graph_launch)(lane.graphs[graph].1, lane.stream), "the graph's launch")?;
+                calls.check((calls.event_record)(lane.done, lane.stream), "the batch's event")
+            })()
+        };
+        self.broken |= launched.is_err();
+        launched.map(|()| graph)
     }
 
     fn collect(&mut self, calls: &CudaCalls, (index, graph): (usize, usize), count: usize) -> PyResult<&[f32]> {
+        let (device, blocking_wait, lane) = (self.device, self.blocking_wait, &mut self.lanes[index]);
+        //SAFETY: as launch's
+        let copied = unsafe {
+            (|| {
+                calls.check((calls.set_device)(device), "the lane's device")?;
+                if blocking_wait {
+                    calls.check((calls.event_synchronize)(lane.done), "the batch")?;
+                }
+                calls.check(
+                    (calls.memcpy)(lane.answers_host, lane.graphs[graph].2, count * LEAN_COLUMNS * 4, DEVICE_TO_HOST, lane.stream),
+                    "the answers' copy",
+                )?;
+                calls.check((calls.stream_synchronize)(lane.stream), "the batch")
+            })()
+        };
+        self.broken |= copied.is_err();
+        copied?;
         let lane = &mut self.lanes[index];
-        //SAFETY: as launch's; the pinned answers stay put until this lane's next collect
-        unsafe {
-            calls.check((calls.set_device)(self.device), "the lane's device")?;
-            if self.blocking_wait {
-                calls.check((calls.event_synchronize)(lane.done), "the batch")?;
-            }
-            calls.check(
-                (calls.memcpy)(lane.answers_host, lane.graphs[graph].2, count * LEAN_COLUMNS * 4, DEVICE_TO_HOST, lane.stream),
-                "the answers' copy",
-            )?;
-            calls.check((calls.stream_synchronize)(lane.stream), "the batch")?;
-            lane.pending = false;
-            Ok(std::slice::from_raw_parts(lane.answers_host as *const f32, count * LEAN_COLUMNS))
-        }
+        lane.pending = false;
+        //SAFETY: the pinned answers stay put until this lane's next collect
+        Ok(unsafe { std::slice::from_raw_parts(lane.answers_host as *const f32, count * LEAN_COLUMNS) })
     }
 
     fn settle(&mut self, calls: &CudaCalls) {
@@ -233,6 +247,8 @@ struct Run {
     //how long the search's last rounds gathered beside a round out took to gather (engine_search.py's busy_gathers)
     busy_gathers: VecDeque<f64>,
     error: Option<PyErr>,
+    //the networks (places in the loop's list) whose threads failed in a cuda call of their own
+    broken: Vec<usize>,
     running: usize,
     batches: u64,
     boards: u64,
@@ -606,17 +622,25 @@ impl RoundLoop {
         run.report.take().map(Some).ok_or_else(|| PyRuntimeError::new_err("the round loop ended without a report"))
     }
 
+    //the networks whose threads failed in a cuda call of their own, once the loop has ended
+    fn broken(&self) -> Vec<usize> {
+        self.shared.lock_always().broken.clone()
+    }
+
     fn tell_stop(&self) {
         self.shared.told.store(true, Ordering::Relaxed);
     }
 
     //for a loop whose threads have not ended long past its deadline: they are told to stop and let go unjoined, since dropping the
-    //loop would wait for them, and the networks and searches they may still be in are never freed
-    fn abandon(&mut self) {
+    //loop would wait for them, and the networks and searches they may still be in are never freed. Returns the networks (their places
+    //in the loop's list) whose threads had not ended: the others' threads ended with their rounds back, so those may search again
+    fn abandon(&mut self) -> Vec<usize> {
         self.shared.told.store(true, Ordering::Relaxed);
+        let hung = self.threads.iter().enumerate().filter(|(_, thread)| !thread.is_finished()).map(|(index, _)| index).collect();
         self.threads.clear();
         std::mem::forget(std::mem::take(&mut self._networks));
         std::mem::forget(Arc::clone(&self._searches));
+        hung
     }
 
     fn counts(&self) -> PyResult<(Vec<f64>, u64, u64)> {
@@ -676,6 +700,7 @@ pub(crate) fn start_loop(
             round_seconds,
             busy_gathers: VecDeque::new(),
             error: None,
+            broken: Vec::new(),
             running: built.len(),
             batches: 0,
             boards: 0,
@@ -688,7 +713,8 @@ pub(crate) fn start_loop(
     let count = built.len();
     let threads = built
         .into_iter()
-        .map(|mut network| {
+        .enumerate()
+        .map(|(place, mut network)| {
             let (searches, shared, settings) = (Arc::clone(&searches), Arc::clone(&shared), Arc::clone(&settings));
             std::thread::spawn(move || {
                 if let Some(cpu) = network.cpu {
@@ -707,6 +733,9 @@ pub(crate) fn start_loop(
                     if let Some(error) = failed {
                         run.stopping = true;
                         run.error.get_or_insert(error);
+                        if network.broken {
+                            run.broken.push(place);
+                        }
                     }
                     run.running -= 1;
                 }

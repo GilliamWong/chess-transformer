@@ -331,7 +331,7 @@ def test_a_thread_that_panics_or_fails_ends_the_search_with_an_error(concurrent_
         assert len(searches) == 1
 
 #TCEC game 54: a round loop thread that never ended held back the move until the flag; the search is given up just past its deadline and
-#extension, and the loop let go unjoined (dropping it would wait for the thread)
+#extension, and the loop let go unjoined (dropping it would wait for the thread). The networks of its threads still running are unusable
 def test_a_search_whose_rust_threads_hang_is_given_up(monkeypatch):
     class HungLoop:
         abandoned_at = None
@@ -341,16 +341,45 @@ def test_a_search_whose_rust_threads_hang_is_given_up(monkeypatch):
 
         def abandon(self):
             self.abandoned_at = time.perf_counter()
+            return [1]
     hung = HungLoop()
     monkeypatch.setattr(engine_search, "cuda_runtime", lambda: SimpleNamespace(addresses=dict))
     search = SimpleNamespace(network_cpus=None, networks=[], searches=SimpleNamespace(round_loop=lambda *arguments: hung),
                              rust_round_settings=dict, round_times=[])
     deadline, extension = time.perf_counter() + 0.05, (0, 0.1)
     run = engine_search.SearchRun(None, deadline, extension, False, None, None, math.inf, (0, 0, 0))
-    with pytest.raises(RuntimeError, match="had not ended"):
+    with pytest.raises(engine_search.SearchGivenUp, match="had not ended"):
         EngineSearch.rounds_in_rust(search, run)
     given_up_after = hung.abandoned_at - (deadline + extension[1])
     assert engine_search.HUNG_SECONDS <= given_up_after < engine_search.HUNG_SECONDS + 0.5
+    assert search.unusable == [1]
+
+#a round loop's failure, raised once all its threads have ended, leaves unusable the networks whose own cuda calls failed
+def test_a_failed_round_loop_leaves_the_networks_whose_cuda_calls_failed_unusable(monkeypatch):
+    class FailedLoop:
+        def wait(self, seconds):
+            raise selfplay_rs.CudaError("the graph's launch: cuda error 700, an illegal memory access was encountered")
+
+        def broken(self):
+            return [2]
+    monkeypatch.setattr(engine_search, "cuda_runtime", lambda: SimpleNamespace(addresses=dict))
+    search = SimpleNamespace(network_cpus=None, networks=[], searches=SimpleNamespace(round_loop=lambda *arguments: FailedLoop()),
+                             rust_round_settings=dict, round_times=[])
+    run = engine_search.SearchRun(None, time.perf_counter() + 1.0, None, False, None, None, math.inf, (0, 0, 0))
+    with pytest.raises(selfplay_rs.CudaError):
+        EngineSearch.rounds_in_rust(search, run)
+    assert search.unusable == [2]
+
+#after a failed search the next player searches on its networks but those it left unusable; after a gpu's failure that no network was
+#found to have made, on none (they are all loaded again)
+def test_the_networks_a_failed_search_leaves_fit_to_search():
+    search = EngineSearch.__new__(EngineSearch)
+    search.networks, search.unusable = ["a", "b", "c"], []
+    gpu_failures = [selfplay_rs.CudaError("cuda error 700"), engine_search.CudaError("cuda error 700"), torch.AcceleratorError("CUDA error")]
+    assert search.networks_after(Panic("boom")) == search.networks_after(RuntimeError("a bug")) == ["a", "b", "c"]
+    assert all(search.networks_after(error) == [] for error in gpu_failures)
+    search.unusable = [0, 2]
+    assert search.networks_after(engine_search.SearchGivenUp("stuck")) == search.networks_after(gpu_failures[0]) == ["b"]
 
 #a thread that finds the deadline due must not stop a fresh tree before the first leaf of another thread is out
 @gpu
@@ -967,6 +996,51 @@ def test_a_search_that_fails_at_once_plays_the_last_searchs_plan(monkeypatch, ca
 
     answer = "g1f3" if planned else next(iter(after.legal_moves)).uci()
     assert [line for line in sent if line.startswith("bestmove")] == ["bestmove e2e4", f"bestmove {answer}"] and answer in sent[-2]
+    capsys.readouterr()
+
+#the next go's player is built on the networks the failed search left fit to search, which are not loaded again: all of them after a panic,
+#all but the stuck threads' after a search given up (and it keeps its memory, so the next players get half the cache and tree limit), and
+#none after a gpu's failure that no network was found to have made
+@pytest.mark.parametrize("error, unusable, loads, left, halved", [
+    (Panic("boom"), [], 1, ["a", "b", "c"], False),
+    (engine_search.SearchGivenUp("stuck"), [1], 1, ["a", "c"], True),
+    (selfplay_rs.CudaError("cuda error 700"), [], 2, ["a", "b", "c"], False)])
+def test_a_failed_search_leaves_its_networks_to_the_next_player(monkeypatch, capsys, error, unusable, loads, left, halved):
+    loaded, built, searched, sent = [], [], [], []
+
+    class Player(EngineSearch):
+        def __init__(self, networks):
+            self.networks, self.unusable = networks, []
+
+        def search(self, board, nodes, seconds, extension, stop=None, info=None):
+            searched.append(board.fen())
+            if len(searched) == 2:
+                self.unusable = unusable
+                raise error
+            return SearchReport(0.5, [next(iter(board.legal_moves))], 1, [])
+
+        def advance(self, board):
+            return False
+
+    def load(*arguments):
+        loaded.append(arguments)
+        return uci.Networks(["a", "b", "c"], 4, "3 gpus (0,1,2)", None, [0, 1, 2], 3)
+
+    def build(networks, tablebase, options):
+        built.append((networks, options))
+        return Player(list(networks.network))
+    monkeypatch.setattr(uci, "load_networks", load)
+    monkeypatch.setattr(uci, "build_player", build)
+    monkeypatch.setattr(uci, "send", sent.append)
+    script = ["setoption name RamLimitMb value 1000", "position startpos", "go nodes 10", "go nodes 10", "go nodes 10", "quit"]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n".join(script)))
+    uci.main(Path("unused.pt"))
+
+    assert len([line for line in sent if line.startswith("bestmove")]) == 3 and len(loaded) == loads and len(built) == 2
+    (_, first), (networks, then) = built
+    assert networks.network == left and networks.where == ("2 of 3 gpus (0,2)" if unusable else "3 gpus (0,1,2)")
+    assert [then[name] for name in ("cache_positions", "memory_limit_mb")] == [first[name] >> halved for name in ("cache_positions", "memory_limit_mb")]
+    assert first["memory_limit_mb"] == 1000
     capsys.readouterr()
 
 def test_a_search_is_not_answered_for_an_exit(monkeypatch):

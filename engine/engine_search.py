@@ -15,7 +15,7 @@ import torch
 from model.encoding import EXPECTED_SCORE_PER_CENTIPAWN, TOKENS_PER_BOARD
 from engine.selfplay import ANSWER_WIDTH, SIMULATIONS_PER_LEAF, rust_search_settings
 from engine.inference import ExactSizeCompiled, GraphedBatches, chunk_positions, fp16_model, int8_model, small_graph_sizes
-from engine.cuda_runtime import cuda_runtime
+from engine.cuda_runtime import CudaError, cuda_runtime
 from engine.tablebase import TABLEBASE_PIECES, covers, open_tablebase, open_tablebase_path, ranked_moves, wdl_score
 
 LEAVES = 64
@@ -50,6 +50,8 @@ RUST_WAIT_SECONDS = 0.005
 #how long past its deadline and extension a search's rust threads may run before it is given up as stuck: half uci.py's RESERVE_SECONDS,
 #which a move's time never takes, so that uci's fallback move still comes before the flag
 HUNG_SECONDS = 0.5
+#a gpu's failures rather than the search's: they may leave every network on that gpu unusable
+GPU_ERRORS = (selfplay_rs.CudaError, CudaError, torch.AcceleratorError)
 CACHE_POSITIONS = 5_000_000
 #the threads that look for a kept tree's stale leaves after a move, while the opponent thinks (a tree with transpositions has none to look for);
 #0 for the next search's start to look
@@ -73,6 +75,10 @@ HELP_FROM, HELP_UNTIL = 0.25, 0.1
 ROOT_MOVES_REPORTED = 3
 MAX_REPORTED_SCORE = 0.9999 #about 25 pawns
 
+
+#a search whose threads had not ended HUNG_SECONDS past its deadline and extension: it is given up, and they and what they hold are let go
+class SearchGivenUp(RuntimeError):
+    pass
 
 #score is for the side to move (0 lost to 1 won), line starts with the move played; simulations are the root's visits, reused those it had at the start,
 #evaluations the leaves the search sent to the networks (the positions the cache answered and the simulations that needed no network are not among them)
@@ -290,6 +296,9 @@ class EngineSearch:
             raise ValueError("concurrent descents need leaves above 1: one leaf a round is mcts.py's search")
         #the batches and their boards Searches' own round loop launched
         self.rust_counts = [0, 0]
+        #the networks (places in self.networks) a failed search left unfit to search again: their threads stuck (SearchGivenUp), or
+        #their own cuda calls failed
+        self.unusable: list[int] = []
         self.collisions = COLLISIONS if batched else 0
         self.rounds_in_flight = ROUNDS_IN_FLIGHT if batched else 1 #on each network
         self.grow_leaves = grow_leaves if batched else 0
@@ -344,6 +353,14 @@ class EngineSearch:
         return (self.leaves > 1 and self.advance_threads > 0
                 and self.searches.advance(GAME, board.root().fen(), [move.uci() for move in board.move_stack]))
 
+    #the networks a search that failed with `error` leaves fit to search again, for a player built anew: all but those it left unusable,
+    #and none after a gpu's failure that no network was found to have made. A failed search's own tree may be left half changed, and is
+    #not searched again
+    def networks_after(self, error: BaseException) -> list:
+        if isinstance(error, GPU_ERRORS) and not self.unusable:
+            return []
+        return [network for place, network in enumerate(self.networks) if place not in self.unusable]
+
     #searches until `simulations` (counting those of a reused tree), until `seconds` have passed or until `stop` is set (uci's reader thread sets it), whichever
     #comes first; at least one of the three. extension: (the last search's score in centipawns, the seconds this one may add) for a search on the clock whose
     #score falls (FALL_START_CP). info gets the report as it stands about every INFO_SECONDS, for the gui's info lines
@@ -391,7 +408,9 @@ class EngineSearch:
             selfplay_rs.pin_thread(cpu)
         try:
             self.rounds_on(network, run)
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, GPU_ERRORS):
+                self.unusable.append(self.networks.index(network))
             with run.changed:
                 run.stopping = True
                 run.changed.notify_all()
@@ -409,10 +428,18 @@ class EngineSearch:
                                         self.rust_round_settings(), run.simulations, seconds, run.extension, run.only_move, run.root,
                                         list(self.round_times))
         give_up_at = None if run.deadline is None else run.deadline + (run.extension[1] if run.extension else 0.0) + HUNG_SECONDS
-        while (report := loop.wait(RUST_WAIT_SECONDS)) is None:
+        while True:
+            try:
+                report = loop.wait(RUST_WAIT_SECONDS)
+            except BaseException:
+                #raised once every thread has ended: those whose own cuda calls failed leave their networks out of the next player
+                self.unusable = loop.broken()
+                raise
+            if report is not None:
+                break
             if give_up_at is not None and time.perf_counter() >= give_up_at:
-                loop.abandon()
-                raise RuntimeError(f"the search's threads had not ended {HUNG_SECONDS} s past its deadline")
+                self.unusable = loop.abandon()
+                raise SearchGivenUp(f"the search's threads had not ended {HUNG_SECONDS} s past its deadline")
             if run.told is not None and run.told.is_set():
                 loop.tell_stop()
             if run.info is not None and time.perf_counter() >= run.next_info:

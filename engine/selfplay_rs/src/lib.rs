@@ -1190,6 +1190,7 @@ fn selfplay_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Searches>()?;
     module.add_function(wrap_pyfunction!(softmax, module)?)?;
     module.add_class::<rounds::RoundLoop>()?;
+    module.add("CudaError", module.py().get_type::<rounds::CudaError>())?;
     module.add_function(wrap_pyfunction!(cpu_topology, module)?)?;
     module.add_function(wrap_pyfunction!(cpu_sockets, module)?)?;
     module.add_function(wrap_pyfunction!(pin_thread, module)?)?;

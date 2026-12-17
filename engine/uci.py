@@ -16,7 +16,7 @@ import torch
 from engine.inference import cpu_batches
 from model.checkpoint import latest_checkpoint, load_model, served_value_sharpness
 from engine.engine_search import (ADVANCE_THREADS, CACHE_POSITIONS, ENGINE_FP16_BLOCKS, ENGINE_PRECISION, GC_THREADS, LEAVES, PRECISIONS,
-                                  SMART_PRUNING_FACTOR, UNLIMITED, EngineSearch, SearchReport, engine_network, engine_networks,
+                                  SMART_PRUNING_FACTOR, UNLIMITED, EngineSearch, SearchGivenUp, SearchReport, engine_network, engine_networks,
                                   engine_search_settings, parse_changes, score_to_centipawns)
 from engine.mcts import SIMULATIONS
 from engine.tablebase import (MOST_PIECES, TABLE_SETS, TABLEBASE_PIECES, found_tables, most_pieces, open_tablebase, open_tablebase_path, path_folders,
@@ -309,6 +309,9 @@ class Networks:
     leaves: int
     where: str
     value_sharpness: float | None = None
+    #for a load on several gpus: the gpu of each of its networks, and how many gpus were asked for
+    gpus: list[int] | None = None
+    asked: int = 0
 
 def load_networks(checkpoint_path: Path, gpu: bool, leaves: int, precision: str, fp16_blocks: int, gpus: list[int] | None = None) -> Networks:
     if not gpu:
@@ -317,8 +320,30 @@ def load_networks(checkpoint_path: Path, gpu: bool, leaves: int, precision: str,
     if gpus is None:
         return Networks(engine_network(checkpoint_path, leaves, precision, fp16_blocks), leaves, "one gpu", sharpness)
     network, working = working_networks(checkpoint_path, leaves, precision, fp16_blocks, gpus)
-    count = f"{len(working)}" if len(working) == len(gpus) else f"{len(working)} of {len(gpus)}"
-    return Networks(network, leaves, f"{count} gpus ({','.join(map(str, working))})", sharpness)
+    return Networks(network, leaves, gpus_where(working, len(gpus)), sharpness, working, len(gpus))
+
+#where a load on several gpus runs, for the gui's log: the gpus its networks are on, and how many were asked for when that is more
+def gpus_where(working: list[int], asked: int) -> str:
+    count = f"{len(working)}" if len(working) == asked else f"{len(working)} of {asked}"
+    return f"{count} gpus ({','.join(map(str, working))})"
+
+#the networks a search that failed with `error` leaves for the next player: the load's, less those the search can no longer use
+#(EngineSearch.networks_after); None, to load them all again, if it left none or there was no player
+def networks_left(networks: Networks | None, player, error: BaseException) -> Networks | None:
+    if networks is None or not isinstance(player, EngineSearch):
+        return None
+    left = player.networks_after(error)
+    if len(left) == len(player.networks):
+        return networks
+    if not left or networks.gpus is None:
+        return None
+    gpus = [gpu for gpu, network in zip(networks.gpus, networks.network) if any(network is kept for kept in left)]
+    return Networks(left, networks.leaves, gpus_where(gpus, networks.asked), networks.value_sharpness, gpus, networks.asked)
+
+#a search given up as stuck keeps its tree and cache for the rest of the process (RoundLoop.abandon): each one halves the tree limit and the
+#cache of the players built after it, so that all of them together take at most about twice what one may
+def after_given_up(search_options: dict, given_up: int) -> dict:
+    return {name: search_options[name] >> given_up for name in ("cache_positions", "memory_limit_mb")}
 
 #a search on a load's networks, the gui told of it; search_options are EngineSearch's keyword arguments
 def build_player(networks: Networks, tablebase: bool, search_options: dict) -> EngineSearch:
@@ -582,6 +607,7 @@ def main(checkpoint_path: Path, simulations: int = SIMULATIONS, gpu: bool = Fals
     player = None
     networks = None #a load's, kept while the search is built again for other options
     loaded_for = built_with = None #the options the networks were loaded for, and those the player was built with
+    given_up = 0 #the searches given up as stuck (SearchGivenUp)
     board = chess.Board()
     clock = Clock(**options.clock())
     commands = Commands(sys.stdin, infinite_until_stop)
@@ -605,7 +631,7 @@ def main(checkpoint_path: Path, simulations: int = SIMULATIONS, gpu: bool = Fals
             networks = load_networks(checkpoint_path, gpu, options.leaves, precision, fp16_blocks, options.gpus)
             loaded_for = load_options
         use_tablebase, set_options = build_options
-        player = build_player(networks, use_tablebase, {**search_options, **set_options})
+        player = build_player(networks, use_tablebase, {**search_options, **set_options, **after_given_up(set_options, given_up)})
         built_with = build_options
         return player
 
@@ -643,13 +669,16 @@ def main(checkpoint_path: Path, simulations: int = SIMULATIONS, gpu: bool = Fals
         return move
 
     #a search that fails still answers, with its newest info line's move, else the last search's planned one, else the first legal move; the gui is
-    #told, stderr has the traceback. The networks are loaded and the player built again for the next go, as its search may be left half done
+    #told, stderr has the traceback. The next go builds the player again, as its tree may be left half done, on the networks the failed search
+    #left fit to search (networks_left); only those it could not are loaded again
     def fallback_move(error: BaseException) -> chess.Move:
-        nonlocal player, networks
+        nonlocal networks, given_up
         traceback.print_exception(error)
+        if isinstance(error, SearchGivenUp):
+            given_up += 1
         move = newest[0] if newest else next(iter(board.legal_moves))
         send(f"info string the search failed ({error!r}): playing {move.uci()}")
-        player = networks = None
+        networks = networks_left(networks, player, error)
         return move
 
     while (received := commands.next()) is not None:
@@ -687,14 +716,18 @@ def main(checkpoint_path: Path, simulations: int = SIMULATIONS, gpu: bool = Fals
                 send(f"info string {error}: the last position stays")
 
         elif command == "go":
+            failed = False
             try:
                 move = move_for(go)
             except (KeyboardInterrupt, SystemExit):
                 raise
             except BaseException as error: #pyo3's PanicException, a rust panic, is not an Exception
-                move = fallback_move(error)
+                move, failed = fallback_move(error), True
             send(f"bestmove {move.uci() if move is not None else '0000'}")
-            if move is not None:
+            if failed:
+                #the failed search's tree is freed once its move is out, as a big one takes a while
+                player = None
+            elif move is not None:
                 advance_after(player, board, move)
             commands.finished(go)
 
