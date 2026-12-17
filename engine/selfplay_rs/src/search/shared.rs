@@ -528,9 +528,11 @@ impl SharedTree {
 
     fn writer(&self) -> RwLockWriteGuard<'_, ()> {
         self.writers.fetch_add(1, Ordering::AcqRel);
-        let writer = self.gate.write().expect("the gate");
+        let writer = self.gate.write();
+        //taken off also for a gate a writer's panic left poisoned: the readers giving way to this writer then find the gate poisoned
+        //and fail as it does, where they would otherwise wait for it for ever
         self.writers.fetch_sub(1, Ordering::AcqRel);
-        writer
+        writer.expect("the gate")
     }
 
     //runs `work` with the tree to itself, once every call has left it. The caller's share is given up first and taken again
