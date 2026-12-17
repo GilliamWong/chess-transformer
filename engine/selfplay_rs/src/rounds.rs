@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -295,6 +295,20 @@ impl Shared {
     fn lock_always(&self) -> MutexGuard<'_, Run> {
         self.run.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    //lock_always, if the run can be had within `seconds`: for the waiting thread, which must still give the search up when a thread
+    //is stuck holding the run (as in the searches' own lock, which it takes under the run's)
+    fn lock_within(&self, seconds: f64) -> Option<MutexGuard<'_, Run>> {
+        let until = Instant::now() + Duration::from_secs_f64(seconds.max(0.0));
+        loop {
+            match self.run.try_lock() {
+                Ok(run) => return Some(run),
+                Err(TryLockError::Poisoned(broken)) => return Some(broken.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_micros(100)),
+                Err(TryLockError::WouldBlock) => return None,
+            }
+        }
+    }
 }
 
 fn sharpen(score: f64, sharpness: f64) -> f64 {
@@ -564,7 +578,9 @@ impl RoundLoop {
     //None if the rounds take longer than `seconds`; a thread's failure (a cuda error, a panic) is raised when all have ended
     fn wait(&mut self, py: Python<'_>, seconds: f64) -> PyResult<Option<SearchReport>> {
         let done = py.detach(|| {
-            let run = self.shared.lock_always();
+            let Some(run) = self.shared.lock_within(seconds) else {
+                return false;
+            };
             let (run, _) = self
                 .shared
                 .changed
