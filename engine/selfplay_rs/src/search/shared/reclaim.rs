@@ -1,6 +1,6 @@
 //what a move leaves dead, freed beside the next search (see the references in shared.rs)
 use super::*;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 //the nodes a sweeper or drain frees before it looks again, and the garbage it takes at a time
 const SWEEP_BATCH: usize = 256;
@@ -25,6 +25,16 @@ pub struct Garbage {
 impl Garbage {
     fn idle(&self) -> bool {
         self.dead.is_empty() && self.lists.is_empty() && self.working == 0
+    }
+}
+
+//a thread that took a batch of the garbage counts as working until this goes, also if freeing the batch panicked: a count left behind
+//would have every descent short of room wait for ever for room that no thread is freeing
+struct Working<'a>(&'a Mutex<Garbage>);
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).working -= 1;
     }
 }
 
@@ -104,6 +114,7 @@ impl SharedTree {
 
     //frees up to `budget` nodes of the batch and returns what it freed; the rest goes back to the garbage, once the room is given back
     fn free_garbage(&self, (mut dead, lists): (Vec<u32>, Vec<u32>), budget: usize) -> usize {
+        let _working = Working(&self.garbage);
         let mut freed = Freed::default();
         let mut nodes = 0;
         while nodes < budget
@@ -117,9 +128,7 @@ impl SharedTree {
         }
         self.give_back(&mut freed);
         self.counts.reclaimed.fetch_add(nodes as u64, Ordering::Relaxed);
-        let mut garbage = self.garbage.lock().expect("the garbage");
-        garbage.dead.append(&mut dead);
-        garbage.working -= 1;
+        self.garbage.lock().expect("the garbage").dead.append(&mut dead);
         nodes + lists.len()
     }
 

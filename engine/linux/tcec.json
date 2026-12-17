@@ -1,7 +1,7 @@
 [
     {
         "command": "./fry.sh",
-        "name": "Fry 0.2.1",
+        "name": "Fry 0.2.2",
         "restart": "on",
         "options": [
             {

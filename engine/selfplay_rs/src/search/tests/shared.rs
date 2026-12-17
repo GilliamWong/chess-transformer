@@ -57,7 +57,7 @@ fn finish_round(tree: &SharedTree, round: u64, boards: &[u8], settings: &SearchS
     }
 }
 
-//search_in_flight's rounds on this thread; returns every round's boards
+//search_in_flight's rounds on this thread, each gathered with `helpers` threads beside it (gather_helped); returns every round's boards
 fn run_rounds(
     tree: &SharedTree,
     next_round: &AtomicU64,
@@ -68,6 +68,7 @@ fn run_rounds(
     tables: Option<&Tables>,
     network: &SharedNetwork,
     memory_limit: usize,
+    helpers: usize,
 ) -> Vec<Vec<u8>> {
     let (mut rounds, mut gathered) = (VecDeque::new(), Vec::new());
     loop {
@@ -77,7 +78,11 @@ fn run_rounds(
             let id = next_round.fetch_add(1, Ordering::Relaxed);
             let round = Round { id, leaves, simulations: 3 * leaves, collisions: leaves, visit_limit: simulations, memory_limit };
             let mut boards = Vec::new();
-            let queued = tree.gather(&round, settings, tables, Some(&network.cache), &mut boards);
+            let queued = if helpers == 0 {
+                tree.gather(&round, settings, tables, Some(&network.cache), &mut boards)
+            } else {
+                gather_helped(tree, &round, helpers, settings, tables, &network.cache, &mut boards)
+            };
             assert_eq!(boards.len(), queued.len() * TOKENS_PER_BOARD);
             tree.queue(id, queued);
             gathered.push(boards.clone());
@@ -90,6 +95,47 @@ fn run_rounds(
     gathered
 }
 
+//a round's gather as Searches gathers it with helpers: the call asks for them once it has made `alone` simulations (none or a third of
+//the round's, by turns), and they then gather beside it until it ends; their leaves and boards follow its own
+fn gather_helped(
+    tree: &SharedTree,
+    round: &Round,
+    helpers: usize,
+    settings: &SearchSettings,
+    tables: Option<&Tables>,
+    cache: &SharedCache,
+    boards: &mut Vec<u8>,
+) -> Vec<PendingLeaf> {
+    let together = Together::default();
+    let (called, ended) = (AtomicBool::new(false), AtomicBool::new(false));
+    let alone = if round.id % 2 == 0 { 0 } else { round.simulations / 3 };
+    std::thread::scope(|scope| {
+        let helping: Vec<_> = (0..helpers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut boards = Vec::new();
+                    while !called.load(Ordering::Acquire) {
+                        if ended.load(Ordering::Acquire) {
+                            return (Vec::new(), boards);
+                        }
+                        std::thread::yield_now();
+                    }
+                    (tree.gather_together(round, &together, None, settings, tables, Some(cache), &mut boards), boards)
+                })
+            })
+            .collect();
+        let call_for_help = || called.store(true, Ordering::Release);
+        let mut queued = tree.gather_together(round, &together, Some((alone, &call_for_help)), settings, tables, Some(cache), boards);
+        ended.store(true, Ordering::Release);
+        for helper in helping {
+            let (leaves, helper_boards) = helper.join().expect("a helper");
+            queued.extend(leaves);
+            boards.extend(helper_boards);
+        }
+        queued
+    })
+}
+
 fn shared_in_flight(
     tree: &SharedTree,
     simulations: u32,
@@ -99,7 +145,7 @@ fn shared_in_flight(
     network: &SharedNetwork,
     memory_limit: usize,
 ) -> Vec<Vec<u8>> {
-    run_rounds(tree, &AtomicU64::new(0), simulations, in_flight, 64, settings, tables, network, memory_limit)
+    run_rounds(tree, &AtomicU64::new(0), simulations, in_flight, 64, settings, tables, network, memory_limit, 0)
 }
 
 fn search_on_threads(
@@ -112,11 +158,26 @@ fn search_on_threads(
     network: &SharedNetwork,
     memory_limit: usize,
 ) {
+    helped_search_on_threads(tree, threads, 0, simulations, in_flight, most_leaves, settings, network, memory_limit);
+}
+
+//search_on_threads with `helpers` threads beside each of the threads' gathers
+fn helped_search_on_threads(
+    tree: &SharedTree,
+    threads: usize,
+    helpers: usize,
+    simulations: u32,
+    in_flight: usize,
+    most_leaves: u32,
+    settings: &SearchSettings,
+    network: &SharedNetwork,
+    memory_limit: usize,
+) {
     crate::search::shared::JITTER.store(true, Ordering::Relaxed);
     let next_round = AtomicU64::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            scope.spawn(|| run_rounds(tree, &next_round, simulations, in_flight, most_leaves, settings, None, network, memory_limit));
+            scope.spawn(|| run_rounds(tree, &next_round, simulations, in_flight, most_leaves, settings, None, network, memory_limit, helpers));
         }
     });
 }
@@ -546,9 +607,10 @@ fn an_audit_finds_a_node_that_holds_another_positions_move() {
 }
 
 //cargo test --release kept_graph_stress -- --ignored --nocapture: games played on a kept graph for STRESS_SECONDS (default 60) as Searches
-//plays them: each move searched by STRESS_THREADS calls in jitter, the root held then moved two plies, the rest freed by sweepers beside
-//the next search, and under STRESS_LIMIT_MB the freed room given out again; every tree audited after its search, positions first. It
-//looks for any other way than a key clash (above) to give a move another position's node. From TCEC game 54's position at its panic
+//plays them: each move searched by STRESS_THREADS calls in jitter (each gather joined by STRESS_HELPERS threads, as Searches' helpers
+//join one), the root held then moved two plies, the rest freed by sweepers beside the next search, and under STRESS_LIMIT_MB the freed
+//room given out again; every tree audited after its search, positions first. It looks for any other way than a key clash (above) to give
+//a move another position's node. From TCEC game 54's position at its panic
 #[test]
 #[ignore]
 fn kept_graph_stress() {
@@ -556,6 +618,7 @@ fn kept_graph_stress() {
     let seconds = stress_setting("STRESS_SECONDS", 60.0f64);
     let (threads, per_move) = (stress_setting("STRESS_THREADS", 8usize), stress_setting("STRESS_MOVE_VISITS", 30_000u32));
     let memory_limit = stress_setting("STRESS_LIMIT_MB", 48usize) * 1_000_000;
+    let helpers = stress_setting("STRESS_HELPERS", 0usize);
     let settings = graph_settings(true);
     let network = SharedNetwork::new();
     let started = Instant::now();
@@ -566,7 +629,7 @@ fn kept_graph_stress() {
         let mut tree = Arc::new(graph_shared_tree_after(fen, &[]));
         for _ in 0..80 {
             let target = tree.root().visits() + per_move;
-            search_on_threads(&tree, threads, target, 2, 16, &settings, &network, memory_limit);
+            helped_search_on_threads(&tree, threads, helpers, target, 2, 16, &settings, &network, memory_limit);
             tree.quiet(|| tree.close());
             tree.join_sweepers();
             tree.audit();
@@ -592,7 +655,7 @@ fn kept_graph_stress() {
         tree.quiet(|| tree.close());
         tree.join_sweepers();
     }
-    println!("STRESS\t{games} games\t{searches} searches\t{threads} threads\t{per_move} visits a move\tlimit {memory_limit}");
+    println!("STRESS\t{games} games\t{searches} searches\t{threads} threads\t{helpers} helpers\t{per_move} visits a move\tlimit {memory_limit}");
 }
 
 fn stress_setting<T: std::str::FromStr>(name: &str, default: T) -> T {

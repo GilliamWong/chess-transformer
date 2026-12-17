@@ -465,7 +465,9 @@ impl Searches {
     }
 
     pub(crate) fn shared_report_now(&self, id: u64) -> PyResult<Option<SearchReport>> {
-        let state = self.lock()?;
+        let Some(state) = self.lock_now()? else {
+            return Ok(None);
+        };
         let search = state.shared_search(id).ok_or_else(|| no_search(id))?;
         Ok(search.tree.root().has_edges().then(|| search.report()))
     }

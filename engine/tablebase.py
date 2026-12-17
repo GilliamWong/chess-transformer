@@ -168,7 +168,8 @@ class TablebaseMove:
     def rank(self) -> tuple[int, int]:
         return (-self.wdl, self.plies_to_zeroing if self.wdl > 0 else -self.plies_to_zeroing if self.wdl < 0 else 0)
 
-#best first; ties keep the order of the legal moves. None if the probes are not done by `deadline` (time.perf_counter's): tables on a slow disk; or a table is missing
+#best first; ties keep the order of the legal moves. None if the probes are not done by `deadline` (time.perf_counter's): tables on a slow disk;
+#or a table is missing or cannot be read (python-chess's OSError for a damaged file), as the search's own probes take it
 def ranked_moves(tablebase: chess.syzygy.Tablebase, board: chess.Board, deadline: float | None = None) -> list[TablebaseMove] | None:
     moves = []
     clock = board.halfmove_clock
@@ -188,7 +189,7 @@ def ranked_moves(tablebase: chess.syzygy.Tablebase, board: chess.Board, deadline
                 #the tables count the 50-move rule from a clock of 0 at the next position: the root's clock and this move's plies must fit in 100
                 if abs(wdl) == 2 and clock + plies > 100:
                     wdl //= 2
-        except chess.syzygy.MissingTableError:
+        except (chess.syzygy.MissingTableError, OSError):
             return None
         finally:
             board.pop()

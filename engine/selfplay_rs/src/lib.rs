@@ -21,7 +21,7 @@ use shakmaty::{CastlingMode, Chess, Color, Move, Position};
 use shakmaty_syzygy::SyzygyError;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
 fn tablebase_error(error: SyzygyError) -> PyErr {
@@ -355,6 +355,10 @@ struct Stops {
     walk: AtomicBool,
 }
 
+fn broken_searches() -> PyErr {
+    PyRuntimeError::new_err("a call to these searches panicked, which may have left them broken")
+}
+
 //drops a tree on a thread of its own: the search's clock does not wait for the memory to be given back
 fn drop_later<T: Send + 'static>(value: T) {
     let _ = std::thread::Builder::new().spawn(move || drop(value));
@@ -534,7 +538,17 @@ impl<'a> Answers<'a> {
 
 impl Searches {
     fn lock(&self) -> PyResult<MutexGuard<'_, State>> {
-        self.state.lock().map_err(|_| PyRuntimeError::new_err("a call to these searches panicked, which may have left them broken"))
+        self.state.lock().map_err(|_| broken_searches())
+    }
+
+    //lock, but None while another thread holds the state: for a look that can wait for the next one, by a thread that must not be
+    //held up by a search's thread stuck holding it (report_now's, from the thread that gives a stuck search up)
+    fn lock_now(&self) -> PyResult<Option<MutexGuard<'_, State>>> {
+        match self.state.try_lock() {
+            Ok(state) => Ok(Some(state)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => Err(broken_searches()),
+        }
     }
 
     //a leaf's lean columns: its moves' ids, then the score's, to a row's length
@@ -992,13 +1006,15 @@ impl Searches {
         })
     }
 
-    //None while the root has no moves yet (its first simulation is still out)
+    //None while the root has no moves yet (its first simulation is still out), or while another thread holds the searches (lock_now)
     fn report_now(&self, py: Python<'_>, id: u64) -> PyResult<Option<SearchReport>> {
         py.detach(|| {
             if self.concurrent_descents {
                 return self.shared_report_now(id);
             }
-            let state = self.lock()?;
+            let Some(state) = self.lock_now()? else {
+                return Ok(None);
+            };
             let search = find_search(&state, id)?;
             Ok(search.tree.root().has_edges().then(|| search.report()))
         })
@@ -1174,6 +1190,7 @@ fn selfplay_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Searches>()?;
     module.add_function(wrap_pyfunction!(softmax, module)?)?;
     module.add_class::<rounds::RoundLoop>()?;
+    module.add("CudaError", module.py().get_type::<rounds::CudaError>())?;
     module.add_function(wrap_pyfunction!(cpu_topology, module)?)?;
     module.add_function(wrap_pyfunction!(cpu_sockets, module)?)?;
     module.add_function(wrap_pyfunction!(pin_thread, module)?)?;

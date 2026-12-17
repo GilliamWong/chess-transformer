@@ -35,6 +35,15 @@ def test_the_best_move_keeps_the_roots_result_at_the_50_move_edge(tablebase, fen
 
     assert ranked_moves(tablebase, board)[0].wdl == 1
 
+#a table that cannot be read (python-chess's OSError for a damaged file) leaves the root to the search, as a missing one does
+def test_a_table_that_cannot_be_read_leaves_the_root_to_the_search():
+    class DamagedTables:
+        def probe_wdl(self, board):
+            raise OSError("invalid magic header: ensure 'KPvK.rtbw' is a valid syzygy tablebase file")
+        probe_dtz = probe_wdl
+
+    assert ranked_moves(DamagedTables(), chess.Board("8/8/8/8/5k2/8/4P3/4K3 w - - 0 1")) is None
+
 
 #the tables assume a clock of 0: a quiet move's win or loss needs the clock plus its plies to reach the zeroing move within 100, else it is a draw
 @pytest.mark.parametrize("fen", ["6K1/1B5N/8/8/8/8/8/3k4 w - - 0 1", "6K1/1B5N/8/8/8/8/8/3k4 b - - 0 1"])
