@@ -907,6 +907,10 @@ class FailingPlayer(RecordingPlayer):
 
 #uci.main on the script with a RecordingPlayer (or `player`): its searches (fen, nodes, seconds, extension), the lines sent and build_player's
 #arguments at each build (networks, tablebase, search options), the networks being load_networks' arguments at their load
+#a go's time counts from when it came, and a script's gos all come at its start: what the engine took before a go's search comes off its time
+def on_the_clock(seconds: float):
+    return pytest.approx(seconds, abs=0.1)
+
 def run_uci(monkeypatch, script: list[str], player: RecordingPlayer | None = None, **main_arguments) -> tuple[list, list[str], list]:
     player, sent, built = RecordingPlayer() if player is None else player, [], []
     monkeypatch.setattr(uci, "load_networks", lambda *arguments: arguments)
@@ -1050,6 +1054,17 @@ def test_a_failed_search_leaves_its_networks_to_the_next_player(monkeypatch, cap
     assert first["memory_limit_mb"] == 1000
     capsys.readouterr()
 
+#a go's time counts from when it came: what it took before its search (a player built again after a failed search) comes out of the move's
+def test_the_time_a_go_takes_before_its_search_is_the_moves_own(monkeypatch):
+    player, sent = RecordingPlayer(), []
+    monkeypatch.setattr(uci, "load_networks", lambda *arguments: arguments)
+    monkeypatch.setattr(uci, "build_player", lambda *arguments: time.sleep(0.5) or player)
+    monkeypatch.setattr(uci, "send", sent.append)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n".join(["position startpos", "go movetime 2000", "quit"])))
+    uci.main(Path("unused.pt"))
+    [(_, _, seconds, _)] = player.searches
+    assert seconds == pytest.approx(2.0 - MOVE_OVERHEAD_SECONDS - 0.5, abs=0.1)
+
 def test_a_search_is_not_answered_for_an_exit(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         run_uci(monkeypatch, ["position startpos", "go nodes 10", "quit"], FailingPlayer({0}, KeyboardInterrupt()))
@@ -1139,7 +1154,7 @@ def test_a_new_game_starts_a_fresh_clock(monkeypatch):
     go = ["position startpos", "go wtime 60000 btime 60000 winc 600 binc 600"]
     searches, _, _ = run_uci(monkeypatch, ["uci", "isready", *go * 8, "ucinewgame", *go, "quit"])
     seconds, extensions = [seconds for _, _, seconds, _ in searches], [extension for *_, extension in searches]
-    assert seconds[7] > 2 * seconds[0] and seconds[8] == seconds[0]
+    assert seconds[7] > 2 * seconds[0] and seconds[8] == on_the_clock(seconds[0])
     assert extensions[0] is None and extensions[8] is None
     last_score, extra = extensions[1]
     assert last_score == 0 and extra > 0
@@ -1590,8 +1605,8 @@ def test_the_engine_takes_lc0s_time_options(monkeypatch):
     options = ["--first-move-bonus", "1.8", "--book-ply-bonus", "0.25", "--smart-pruning-factor", "1.33"]
     run_uci_main(monkeypatch, *options, stdin="\n".join(script))
 
-    first = pytest.approx(Clock(**LC0_FIRST_MOVE).limits(CLOCK_60, chess.Board(), 800)[1])
-    assert given[0] == (first, 1.33) and given[1][0] != first and given[2] == given[0]
+    first = on_the_clock(Clock(**LC0_FIRST_MOVE).limits(CLOCK_60, chess.Board(), 800)[1])
+    assert given[0] == (first, 1.33) and given[1][0] != first and given[2] == (first, 1.33)
     with pytest.raises(SystemExit) as refused:
         run_uci_main(monkeypatch, "--smart-pruning-factor", "0")
     assert refused.value.code == 2
@@ -2095,8 +2110,8 @@ def test_go_infinite_runs_the_simulations_by_default(monkeypatch):
 def test_go_ponder_is_an_ordinary_go(monkeypatch):
     searches, sent, _ = run_uci(monkeypatch, ["position startpos", "go ponder wtime 10000 btime 10000", "ponderhit", "go ponder movetime 500", "quit"])
 
-    assert [(nodes, seconds) for _, nodes, seconds, _ in searches] == [(None, pytest.approx(Clock().limits("wtime 10000".split(), chess.Board(), 800)[1])),
-                                                                         (None, pytest.approx(0.5 - MOVE_OVERHEAD_SECONDS))]
+    assert [(nodes, seconds) for _, nodes, seconds, _ in searches] == [(None, on_the_clock(Clock().limits("wtime 10000".split(), chess.Board(), 800)[1])),
+                                                                         (None, on_the_clock(0.5 - MOVE_OVERHEAD_SECONDS))]
     assert len([line for line in sent if line.startswith("bestmove")]) == 2
 
 #MoveOverhead reaches the next go's time; an option set once the search is built builds it again on the networks loaded (fastchess sends its
@@ -2117,7 +2132,7 @@ def test_the_options_reach_the_search(monkeypatch):
              "advance_threads": 12, "gc_threads": 6}
     assert [(tablebase, options) for _, tablebase, options in built] == [(False, first), (False, {**first, "cache_positions": 5, "advance_threads": 0})]
     assert built[0][0] is built[1][0]
-    assert [seconds for _, _, seconds, _ in searches] == [pytest.approx(0.5), pytest.approx(0.9), pytest.approx(0.9)]
+    assert [seconds for _, _, seconds, _ in searches] == [on_the_clock(0.5), on_the_clock(0.9), on_the_clock(0.9)]
     told = [line for line in sent if line.startswith("info string")]
     assert len(told) == 5 and "AdvanceThreads" in told[0] and "GcThreads" in told[1] and "-1" in told[2] and "8" in told[3] and "Hash" in told[4]
     assert "option name GcThreads type spin default 2 min 0 max 64" in sent
@@ -2139,7 +2154,7 @@ def test_the_competition_options_reach_the_search(monkeypatch):
     (loaded, _, options), (loaded_again, _, options_again) = built
     assert (loaded[2], loaded[5]) == (32, [0, 1, 2]) and (loaded_again[2], loaded_again[5]) == (16, [0, 1, 2])
     assert options["smart_pruning"] is False and options["settings"] == {"c_puct": 0.7, "fpu_reduction": 0.3} and options_again == options
-    first = pytest.approx(Clock(first_move_bonus=1.8).limits(CLOCK_60, chess.Board(), 800)[1])
+    first = on_the_clock(Clock(first_move_bonus=1.8).limits(CLOCK_60, chess.Board(), 800)[1])
     assert [seconds for _, _, seconds, _ in searches] == [first, first]
     told = [line for line in sent if line.startswith("info string")]
     assert len(told) == 3 and "device 7" in told[0] and "nope" in told[1] and "BookPlyBonus" in told[2]

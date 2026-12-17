@@ -648,6 +648,9 @@ def main(checkpoint_path: Path, simulations: int = SIMULATIONS, gpu: bool = Fals
         for number in go_numbers(go.arguments)[1]:
             send(f"info string go's {number} is not a whole number: left out")
         nodes, seconds = clock.limits(go.arguments, board, simulations)
+        if seconds is not None:
+            #what the go has taken already (as a player built again after a failed search) is the move's own time
+            seconds = max(0.0, seconds - (time.perf_counter() - go.received))
         if go.until_stop:
             nodes = seconds = None
 
