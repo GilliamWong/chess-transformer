@@ -631,6 +631,12 @@ impl RoundLoop {
         self.shared.told.store(true, Ordering::Relaxed);
     }
 
+    //whether the search has stopped taking rounds (at its limit, told to, or failed); None while another thread holds the run. Its
+    //threads then end once their rounds out are back: those still running a while after are stuck (engine_search.py's HUNG_SECONDS)
+    fn stopped(&self) -> Option<bool> {
+        self.shared.lock_within(0.0).map(|run| run.stopping)
+    }
+
     //for a loop whose threads have not ended long past its deadline: they are told to stop and let go unjoined, since dropping the
     //loop would wait for them, and the networks and searches they may still be in are never freed. Returns the networks (their places
     //in the loop's list) whose threads had not ended: the others' threads ended with their rounds back, so those may search again

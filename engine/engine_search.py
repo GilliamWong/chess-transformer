@@ -47,8 +47,8 @@ SPEED_WAIT_SECONDS = 0.2
 TABLE_MOVE_SHARE = 0.5
 INFO_SECONDS = 1.0
 RUST_WAIT_SECONDS = 0.005
-#how long past its deadline and extension a search's rust threads may run before it is given up as stuck: half uci.py's RESERVE_SECONDS,
-#which a move's time never takes, so that uci's fallback move still comes before the flag
+#how long past its deadline and extension, or past its stop if that came sooner, a search's rust threads may run before it is given up as
+#stuck: half uci.py's RESERVE_SECONDS, which a move's time never takes, so that uci's fallback move still comes before the flag
 HUNG_SECONDS = 0.5
 #a gpu's failures rather than the search's: they may leave every network on that gpu unusable
 GPU_ERRORS = (selfplay_rs.CudaError, CudaError, torch.AcceleratorError)
@@ -76,7 +76,8 @@ ROOT_MOVES_REPORTED = 3
 MAX_REPORTED_SCORE = 0.9999 #about 25 pawns
 
 
-#a search whose threads had not ended HUNG_SECONDS past its deadline and extension: it is given up, and they and what they hold are let go
+#a search whose threads had not ended HUNG_SECONDS past its deadline and extension, or past its stop: it is given up, and they and what
+#they hold are let go
 class SearchGivenUp(RuntimeError):
     pass
 
@@ -428,6 +429,7 @@ class EngineSearch:
                                         self.rust_round_settings(), run.simulations, seconds, run.extension, run.only_move, run.root,
                                         list(self.round_times))
         give_up_at = None if run.deadline is None else run.deadline + (run.extension[1] if run.extension else 0.0) + HUNG_SECONDS
+        stopped = False
         while True:
             try:
                 report = loop.wait(RUST_WAIT_SECONDS)
@@ -437,9 +439,12 @@ class EngineSearch:
                 raise
             if report is not None:
                 break
+            if not stopped and loop.stopped():
+                stopped, stuck_at = True, time.perf_counter() + HUNG_SECONDS
+                give_up_at = stuck_at if give_up_at is None else min(give_up_at, stuck_at)
             if give_up_at is not None and time.perf_counter() >= give_up_at:
                 self.unusable = loop.abandon()
-                raise SearchGivenUp(f"the search's threads had not ended {HUNG_SECONDS} s past its deadline")
+                raise SearchGivenUp(f"the search's threads had not ended {HUNG_SECONDS} s past its deadline or stop")
             if run.told is not None and run.told.is_set():
                 loop.tell_stop()
             if run.info is not None and time.perf_counter() >= run.next_info:

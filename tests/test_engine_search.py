@@ -331,13 +331,20 @@ def test_a_thread_that_panics_or_fails_ends_the_search_with_an_error(concurrent_
         assert len(searches) == 1
 
 #TCEC game 54: a round loop thread that never ended held back the move until the flag; the search is given up just past its deadline and
-#extension, and the loop let go unjoined (dropping it would wait for the thread). The networks of its threads still running are unusable
-def test_a_search_whose_rust_threads_hang_is_given_up(monkeypatch):
+#extension, or just past its stop if it stopped sooner, and the loop let go unjoined (dropping it would wait for the thread). The networks
+#of its threads still running are unusable
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_search_whose_rust_threads_hang_is_given_up(monkeypatch, stops):
     class HungLoop:
-        abandoned_at = None
+        abandoned_at = stopped_at = None
 
         def wait(self, seconds):
             time.sleep(seconds)
+
+        def stopped(self):
+            if stops and self.stopped_at is None:
+                self.stopped_at = time.perf_counter()
+            return stops
 
         def abandon(self):
             self.abandoned_at = time.perf_counter()
@@ -346,12 +353,12 @@ def test_a_search_whose_rust_threads_hang_is_given_up(monkeypatch):
     monkeypatch.setattr(engine_search, "cuda_runtime", lambda: SimpleNamespace(addresses=dict))
     search = SimpleNamespace(network_cpus=None, networks=[], searches=SimpleNamespace(round_loop=lambda *arguments: hung),
                              rust_round_settings=dict, round_times=[])
-    deadline, extension = time.perf_counter() + 0.05, (0, 0.1)
+    deadline, extension = time.perf_counter() + 0.05, (0, 1.0)
     run = engine_search.SearchRun(None, deadline, extension, False, None, None, math.inf, (0, 0, 0))
     with pytest.raises(engine_search.SearchGivenUp, match="had not ended"):
         EngineSearch.rounds_in_rust(search, run)
-    given_up_after = hung.abandoned_at - (deadline + extension[1])
-    assert engine_search.HUNG_SECONDS <= given_up_after < engine_search.HUNG_SECONDS + 0.5
+    given_up_after = hung.abandoned_at - (hung.stopped_at if stops else deadline + extension[1])
+    assert engine_search.HUNG_SECONDS <= given_up_after < engine_search.HUNG_SECONDS + 0.3
     assert search.unusable == [1]
 
 #a round loop's failure, raised once all its threads have ended, leaves unusable the networks whose own cuda calls failed
